@@ -220,7 +220,7 @@ addEventListener('beforeunload', e => { if (S.dirty) { e.preventDefault(); e.ret
 
 // ───────────── save ─────────────
 async function saveAll() {
-  if (!ghReady()) { openGithubHelp(); return; }
+  if (!ghReady()) { openGithubHelp(); return false; }
   const btn = $('#saveBtn'); btn.disabled = true; btn.textContent = '저장 중…';
   try {
     const cur = await ghGetFile('vault.json');
@@ -228,7 +228,7 @@ async function saveAll() {
       const remote = JSON.parse(dec.decode(b64.from(cur.content.replace(/\n/g, ''))));
       if (remote.data.iv !== S.vault.data.iv) {
         const ok = await confirmModal('다른 곳에서 먼저 저장된 내용이 있습니다', '그 사이 다른 사용자(또는 다른 기기)가 저장했습니다. 지금 저장하면 그 변경을 덮어씁니다. 덮어쓰시겠어요? (취소하면 새로고침 후 다시 편집하세요)', '덮어쓰기', true);
-        if (!ok) return;
+        if (!ok) return false;
       }
     }
     for (const [id, bytes] of S.pendingMedia) {
@@ -240,9 +240,11 @@ async function saveAll() {
     localStorage.removeItem(DKEY);
     markDirty();
     toast('저장했습니다. 다른 기기에는 1~2분 뒤 반영됩니다.');
+    return true;
   } catch (e) {
     console.error(e);
     toast(e.status === 401 || e.status === 403 ? 'GitHub 토큰 권한을 확인하세요 (설정)' : '저장 실패: ' + e.message, true);
+    return false;
   } finally { btn.disabled = false; btn.textContent = 'GitHub에 저장'; }
 }
 async function saveVaultOnly(msg) { // used for user/password changes — same path
@@ -613,15 +615,17 @@ function renderSettings() {
     const o = $('#pwOld').value, n = $('#pwNew').value, n2 = $('#pwNew2').value;
     if (n !== n2) return toast('새 비밀번호가 서로 다릅니다', true);
     if (!pwPolicy(n)) return toast('10자 이상, 영문과 숫자를 포함하세요', true);
+    if (!ghReady()) return toast('먼저 아래 GitHub 연결을 저장한 뒤 비밀번호를 변경하세요', true);
+    if (S.dirty && !await confirmModal('저장하지 않은 변경이 있습니다', '비밀번호를 바꾸면 지금까지 편집한 내용도 함께 저장됩니다. 계속할까요?', '계속')) return;
     const u = S.vault.users.find(x => x.h === S.me.h);
     try { const kek = await deriveKek(o, b64.from(u.salt), u.iter || ITER); await aesDec(kek, b64.from(u.iv), b64.from(u.wk), 'hrv-user:' + u.h); }
     catch { return toast('현재 비밀번호가 틀립니다', true); }
-    const w = await wrapForUser(S.me.h, n, S.dekRaw);
+    const prevUsers = S.vault.users, w = await wrapForUser(S.me.h, n, S.dekRaw);
     S.vault.users = S.vault.users.map(x => x.h === S.me.h ? w : x);
-    const meta = S.data.users.find(x => x.h === S.me.h); if (meta) delete meta.mustChange; S.me = meta || S.me;
-    if (!ghReady()) { toast('GitHub 연결 후 저장해야 비밀번호 변경이 반영됩니다', true); markDirty('비밀번호 변경'); return; }
-    await saveVaultOnly(`${S.me.name} 비밀번호 변경`);
-    ['#pwOld', '#pwNew', '#pwNew2'].forEach(s => $(s).value = '');
+    const meta = S.data.users.find(x => x.h === S.me.h), hadFlag = meta && meta.mustChange; if (meta) delete meta.mustChange;
+    const ok = await saveAll();
+    if (ok) { ['#pwOld', '#pwNew', '#pwNew2'].forEach(s => $(s).value = ''); S.me = meta || S.me; await confirmModal('비밀번호를 변경했습니다', '다음 로그인부터 새 비밀번호를 사용하세요. 다른 기기에는 1~2분 뒤 반영됩니다.', '확인'); }
+    else { S.vault.users = prevUsers; if (hadFlag) meta.mustChange = true; markDirty(); toast('비밀번호 변경을 저장하지 못해 이전 비밀번호를 유지합니다', true); }
   };
   if (!isAdmin()) return;
   const readG = () => ({ owner: $('#gOwner').value.trim(), repo: $('#gRepo').value.trim(), branch: $('#gBranch').value.trim() || 'main', token: $('#gToken').value.trim() });
