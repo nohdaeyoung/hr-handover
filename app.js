@@ -1,0 +1,720 @@
+/* 인사총무 인수인계 — encrypted static handbook
+ * All content lives in vault.json (AES-256-GCM, key unwrapped by PBKDF2 from each user's password)
+ * and media/*.bin (AES-256-GCM). Nothing readable is stored in the repository. */
+'use strict';
+
+// ───────────── crypto ─────────────
+const enc = new TextEncoder(), dec = new TextDecoder();
+const subtle = crypto.subtle;
+const b64 = {
+  to(buf) { const u = buf instanceof Uint8Array ? buf : new Uint8Array(buf); let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); },
+  from(s) { const bin = atob(s); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; },
+};
+const rand = n => crypto.getRandomValues(new Uint8Array(n));
+async function sha256b64(str) { return b64.to(await subtle.digest('SHA-256', enc.encode(str))); }
+const userHash = id => sha256b64('hrv-id:' + id.trim().toLowerCase());
+async function deriveKek(pw, salt, iter) {
+  const base = await subtle.importKey('raw', enc.encode(pw), 'PBKDF2', false, ['deriveKey']);
+  return subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+const importDek = raw => subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+async function aesEnc(key, data, aad) { const iv = rand(12); const ct = await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(aad) }, key, data); return { iv, ct: new Uint8Array(ct) }; }
+async function aesDec(key, iv, ct, aad) { return new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(aad) }, key, ct)); }
+async function gzip(u8) { return new Uint8Array(await new Response(new Blob([u8]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer()); }
+async function gunzip(u8) { return new Uint8Array(await new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()); }
+const ITER = 600000;
+async function wrapForUser(h, pw, dekRaw) {
+  const salt = rand(16); const kek = await deriveKek(pw, salt, ITER);
+  const { iv, ct } = await aesEnc(kek, dekRaw, 'hrv-user:' + h);
+  return { h, salt: b64.to(salt), iter: ITER, iv: b64.to(iv), wk: b64.to(ct) };
+}
+async function encryptData(obj) { const { iv, ct } = await aesEnc(S.dek, await gzip(enc.encode(JSON.stringify(obj))), 'hrv-data'); return { iv: b64.to(iv), ct: b64.to(ct) }; }
+async function decryptData(d) { return JSON.parse(dec.decode(await gunzip(await aesDec(S.dek, b64.from(d.iv), b64.from(d.ct), 'hrv-data')))); }
+async function encryptMedia(id, bytes) { const { iv, ct } = await aesEnc(S.dek, bytes, 'hrv-media:' + id); const out = new Uint8Array(12 + ct.length); out.set(iv); out.set(ct, 12); return out; }
+async function decryptMedia(id, file) { return aesDec(S.dek, file.subarray(0, 12), file.subarray(12), 'hrv-media:' + id); }
+
+// ───────────── state ─────────────
+const S = {
+  vault: null, vaultSha: null, dek: null, dekRaw: null, data: null, saved: null, me: null,
+  dirty: false, pendingMedia: new Map(), mediaUrl: new Map(), editMode: false, editing: null, lastActive: Date.now(),
+};
+const IDLE_MS = 30 * 60 * 1000, SKEY = 'hrv-session', DKEY = 'hrv-draft';
+const $ = (s, el = document) => el.querySelector(s), $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => [...rand(5)].map(b => b.toString(16).padStart(2, '0')).join('');
+const canEdit = () => S.me && (S.me.role === 'admin' || S.me.role === 'editor');
+const isAdmin = () => S.me && S.me.role === 'admin';
+const nowIso = () => new Date().toISOString();
+const fmtDate = iso => { const d = new Date(iso); return isNaN(d) ? iso : d.toLocaleString('ko-KR', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }); };
+const ROLE = { admin: '관리자', editor: '편집자', viewer: '열람자' };
+
+function toast(msg, err) { const t = $('#toast'); t.textContent = msg; t.className = 'toast' + (err ? ' err' : ''); t.hidden = false; clearTimeout(t._h); t._h = setTimeout(() => t.hidden = true, err ? 5000 : 2400); }
+
+// ───────────── markdown (escape-first, safe subset) ─────────────
+function inline(s) {
+  s = esc(s);
+  const codes = [];
+  s = s.replace(/`([^`]+)`/g, (_, c) => { codes.push(c); return '\u0000' + (codes.length - 1) + '\u0000'; });
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>');
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\)/g, (_, t, u) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${t}</a>`);
+  s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, (_, p, u) => `${p}<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
+  s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`);
+  return s;
+}
+function md(src) {
+  const lines = String(src || '').replace(/\r/g, '').split('\n');
+  let out = '', i = 0;
+  const isList = l => /^\s*([-*]|\d+[.)])\s+/.test(l);
+  while (i < lines.length) {
+    const l = lines[i];
+    if (/^```/.test(l)) {
+      const buf = []; i++;
+      while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
+      i++; out += `<pre><button class="btn small copy-pre" data-copy-pre>복사</button><code>${esc(buf.join('\n'))}</code></pre>`; continue;
+    }
+    if (/^\s*\|/.test(l) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+      const row = r => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+      const head = row(l); i += 2; const rows = [];
+      while (i < lines.length && /^\s*\|/.test(lines[i])) rows.push(row(lines[i++]));
+      out += `<div class="tbl"><table><thead><tr>${head.map(h => `<th>${inline(h)}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${head.map((_, k) => `<td>${inline(r[k] || '')}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+      continue;
+    }
+    let m;
+    if ((m = l.match(/^(#{1,4})\s+(.*)/))) { const lv = Math.min(4, m[1].length + 2); out += `<h${lv}>${inline(m[2])}</h${lv}>`; i++; continue; }
+    if (/^>\s?/.test(l)) { const buf = []; while (i < lines.length && /^>\s?/.test(lines[i])) buf.push(lines[i++].replace(/^>\s?/, '')); out += `<div class="callout">${md(buf.join('\n'))}</div>`; continue; }
+    if (isList(l)) {
+      const buf = [];
+      while (i < lines.length && (isList(lines[i]) || (/^\s{2,}\S/.test(lines[i]) && buf.length))) buf.push(lines[i++]);
+      out += renderList(buf); continue;
+    }
+    if (!l.trim()) { i++; continue; }
+    const buf = [];
+    while (i < lines.length && lines[i].trim() && !isList(lines[i]) && !/^(```|#{1,4}\s|>)/.test(lines[i]) && !/^\s*\|/.test(lines[i])) buf.push(lines[i++]);
+    if (!buf.length) { buf.push(lines[i++]); }
+    out += `<p>${buf.map(inline).join('<br>')}</p>`;
+  }
+  return out;
+}
+function renderList(lines) {
+  const ind = l => l.match(/^\s*/)[0].length;
+  const base = ind(lines[0]);
+  const ordered = /^\s*\d+[.)]/.test(lines[0]);
+  const items = [];
+  for (const l of lines) {
+    if (ind(l) <= base && /^\s*([-*]|\d+[.)])\s+/.test(l)) items.push({ head: l.replace(/^\s*([-*]|\d+[.)])\s+/, ''), sub: [], n: (l.match(/^\s*(\d+)/) || [])[1] });
+    else if (items.length) items[items.length - 1].sub.push(l);
+  }
+  const start = ordered && items[0].n && items[0].n !== '1' ? ` start="${+items[0].n}"` : '';
+  return `<${ordered ? 'ol' : 'ul'}${start}>${items.map(it => {
+    const subList = it.sub.filter(x => x.trim());
+    let inner = inline(it.head);
+    if (subList.length) inner += /^\s*([-*]|\d+[.)])\s+/.test(subList[0]) ? renderList(subList) : '<br>' + subList.map(x => inline(x.trim())).join('<br>');
+    return `<li>${inner}</li>`;
+  }).join('')}</${ordered ? 'ol' : 'ul'}>`;
+}
+const plain = s => String(s || '').replace(/[`*|>#]/g, ' ').replace(/\s+/g, ' ');
+
+// ───────────── storage (GitHub Pages + API) ─────────────
+const gh = () => (S.data && S.data.settings && S.data.settings.github) || {};
+const ghReady = () => { const g = gh(); return !!(g.owner && g.repo && g.token); };
+function guessRepo() {
+  const m = location.hostname.match(/^([^.]+)\.github\.io$/);
+  return m ? { owner: m[1], repo: (location.pathname.split('/').filter(Boolean)[0]) || `${m[1]}.github.io` } : {};
+}
+async function ghApi(path, opts = {}) {
+  const g = gh();
+  const res = await fetch(`https://api.github.com/repos/${encodeURIComponent(g.owner)}/${encodeURIComponent(g.repo)}${path}`, {
+    ...opts, cache: 'no-store',
+    headers: { Authorization: `Bearer ${g.token}`, Accept: opts.raw ? 'application/vnd.github.raw' : 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(opts.headers || {}) },
+  });
+  return res;
+}
+async function ghGetFile(path) {
+  const r = await ghApi(`/contents/${path}?ref=${encodeURIComponent(gh().branch || 'main')}`);
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`GitHub ${r.status}`);
+  return r.json();
+}
+async function ghPut(path, bytes, sha, message) {
+  const body = { message, content: b64.to(bytes), branch: gh().branch || 'main' };
+  if (sha) body.sha = sha;
+  const r = await ghApi(`/contents/${path}`, { method: 'PUT', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } });
+  if (!r.ok) { const e = new Error(`GitHub ${r.status}`); e.status = r.status; e.detail = await r.text(); throw e; }
+  return r.json();
+}
+async function loadVaultPublic() {
+  const r = await fetch('vault.json?t=' + Date.now(), { cache: 'no-store' });
+  if (!r.ok) throw new Error('vault.json을 불러오지 못했습니다');
+  return r.json();
+}
+async function fetchMediaBytes(id) {
+  if (S.pendingMedia.has(id)) return S.pendingMedia.get(id);
+  let r = await fetch(`media/${id}.bin`, { cache: 'force-cache' });
+  if (!r.ok && ghReady()) r = await ghApi(`/contents/media/${id}.bin?ref=${encodeURIComponent(gh().branch || 'main')}`, { raw: true });
+  if (!r.ok) throw new Error('media ' + r.status);
+  return new Uint8Array(await r.arrayBuffer());
+}
+async function mediaUrl(id) {
+  if (S.mediaUrl.has(id)) return S.mediaUrl.get(id);
+  const p = (async () => { const raw = await decryptMedia(id, await fetchMediaBytes(id)); return URL.createObjectURL(new Blob([raw], { type: sniffType(raw) })); })();
+  S.mediaUrl.set(id, p); p.catch(() => S.mediaUrl.delete(id));
+  return p;
+}
+function sniffType(u) { if (u[0] === 0x89) return 'image/png'; if (u[0] === 0xff) return 'image/jpeg'; if (u[8] === 0x57 && u[9] === 0x45) return 'image/webp'; return 'image/*'; }
+
+// ───────────── session ─────────────
+async function login(id, pw) {
+  const h = await userHash(id);
+  const u = S.vault.users.find(x => x.h === h);
+  await new Promise(r => setTimeout(r, 250));
+  if (!u) throw new Error('bad');
+  const kek = await deriveKek(pw, b64.from(u.salt), u.iter || ITER);
+  let raw;
+  try { raw = await aesDec(kek, b64.from(u.iv), b64.from(u.wk), 'hrv-user:' + h); } catch { throw new Error('bad'); }
+  await openWith(raw, h);
+}
+async function openWith(raw, h) {
+  S.dekRaw = raw; S.dek = await importDek(raw);
+  S.data = await decryptData(S.vault.data);
+  S.saved = JSON.stringify(S.data);
+  const meta = (S.data.users || []).find(x => x.h === h) || { h, id: '?', name: '사용자', role: 'viewer' };
+  S.me = meta;
+  sessionStorage.setItem(SKEY, JSON.stringify({ k: b64.to(raw), h, t: Date.now() }));
+  // freshness: GitHub Pages can lag a minute behind a save — prefer the API copy if connected
+  if (ghReady()) {
+    try {
+      const f = await ghGetFile('vault.json');
+      if (f) {
+        S.vaultSha = f.sha;
+        const remote = JSON.parse(dec.decode(b64.from(f.content.replace(/\n/g, ''))));
+        if (remote.data.iv !== S.vault.data.iv) { S.vault = remote; S.data = await decryptData(remote.data); S.saved = JSON.stringify(S.data); S.me = (S.data.users || []).find(x => x.h === h) || S.me; }
+      }
+    } catch (e) { console.warn(e); }
+  }
+}
+function logout(reason) {
+  sessionStorage.removeItem(SKEY);
+  S.mediaUrl.forEach(p => p.then(u => URL.revokeObjectURL(u)).catch(() => {}));
+  location.hash = '';
+  location.reload();
+  if (reason) console.info(reason);
+}
+['click', 'keydown', 'scroll', 'touchstart'].forEach(ev => addEventListener(ev, () => { S.lastActive = Date.now(); }, { passive: true, capture: true }));
+setInterval(() => {
+  if (S.me && Date.now() - S.lastActive > IDLE_MS) { if (S.dirty) saveDraft(); logout('idle'); }
+}, 30000);
+
+// drafts (encrypted, text only)
+async function saveDraft() {
+  if (!S.dek) return;
+  try { const d = await encryptData(S.data); localStorage.setItem(DKEY, JSON.stringify({ base: S.vault.data.iv, ...d, at: nowIso() })); } catch (e) { console.warn(e); }
+}
+let draftTimer;
+function markDirty(action) {
+  if (action) { S.data.history = S.data.history || []; S.data.history.unshift({ at: nowIso(), user: S.me.name || S.me.id, action }); S.data.history = S.data.history.slice(0, 300); }
+  S.dirty = JSON.stringify(S.data) !== S.saved || S.pendingMedia.size > 0;
+  $('#savebar').hidden = !S.dirty;
+  clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 800);
+}
+addEventListener('beforeunload', e => { if (S.dirty) { e.preventDefault(); e.returnValue = ''; } });
+
+// ───────────── save ─────────────
+async function saveAll() {
+  if (!ghReady()) { openGithubHelp(); return; }
+  const btn = $('#saveBtn'); btn.disabled = true; btn.textContent = '저장 중…';
+  try {
+    const cur = await ghGetFile('vault.json');
+    if (cur) {
+      const remote = JSON.parse(dec.decode(b64.from(cur.content.replace(/\n/g, ''))));
+      if (remote.data.iv !== S.vault.data.iv) {
+        const ok = await confirmModal('다른 곳에서 먼저 저장된 내용이 있습니다', '그 사이 다른 사용자(또는 다른 기기)가 저장했습니다. 지금 저장하면 그 변경을 덮어씁니다. 덮어쓰시겠어요? (취소하면 새로고침 후 다시 편집하세요)', '덮어쓰기', true);
+        if (!ok) return;
+      }
+    }
+    for (const [id, bytes] of S.pendingMedia) {
+      await ghPut(`media/${id}.bin`, bytes, null, `media: ${id}`);
+    }
+    const vault = { ...S.vault, data: await encryptData(S.data), updatedAt: nowIso() };
+    const res = await ghPut('vault.json', enc.encode(JSON.stringify(vault)), cur && cur.sha, `update by ${S.me.id} · ${new Date().toLocaleString('ko-KR')}`);
+    S.vault = vault; S.vaultSha = res.content.sha; S.saved = JSON.stringify(S.data); S.pendingMedia.clear();
+    localStorage.removeItem(DKEY);
+    markDirty();
+    toast('저장했습니다. 다른 기기에는 1~2분 뒤 반영됩니다.');
+  } catch (e) {
+    console.error(e);
+    toast(e.status === 401 || e.status === 403 ? 'GitHub 토큰 권한을 확인하세요 (설정)' : '저장 실패: ' + e.message, true);
+  } finally { btn.disabled = false; btn.textContent = 'GitHub에 저장'; }
+}
+async function saveVaultOnly(msg) { // used for user/password changes — same path
+  markDirty(msg); await saveAll();
+}
+
+// ───────────── modal helpers ─────────────
+function modal(html, onMount) {
+  const back = $('#modal'), box = $('.modal', back); box.innerHTML = html; back.hidden = false;
+  const close = () => { back.hidden = true; box.innerHTML = ''; };
+  back.onclick = e => { if (e.target === back) close(); };
+  onMount && onMount(box, close);
+  const f = box.querySelector('input,button'); f && f.focus();
+  return close;
+}
+function confirmModal(title, body, okText = '확인', danger) {
+  return new Promise(res => modal(`<h2>${esc(title)}</h2><p>${esc(body)}</p><div class="actions"><button class="btn" data-x>취소</button><button class="btn ${danger ? 'danger' : 'primary'}" data-ok>${esc(okText)}</button></div>`,
+    (box, close) => { box.querySelector('[data-x]').onclick = () => { close(); res(false); }; box.querySelector('[data-ok]').onclick = () => { close(); res(true); }; }));
+}
+function openGithubHelp() {
+  modal(`<h2>GitHub 연결이 필요합니다</h2><p>변경 내용을 저장하려면 관리자가 <b>설정 → GitHub 연결</b>에서 저장소 쓰기 토큰을 등록해야 합니다. 그 전까지 변경 내용은 이 브라우저에 암호화된 임시본으로만 보관됩니다.</p>
+  <div class="actions"><button class="btn" data-x>닫기</button>${isAdmin() ? '<a class="btn primary" href="#/settings" data-x>설정으로</a>' : ''}</div>`,
+    (box, close) => $$('[data-x]', box).forEach(b => b.onclick = close));
+}
+
+// ───────────── layout ─────────────
+function sheetById(id) { return S.data.sheets.find(s => s.id === id); }
+function renderSidebar() {
+  const groups = ['인사', '총무'];
+  const route = location.hash;
+  let h = `<nav class="nav nav-home"><a href="#/" class="${route === '' || route === '#/' ? 'active' : ''}"><span>홈 · 월간 흐름</span></a></nav>`;
+  for (const g of groups) {
+    const list = S.data.sheets.filter(s => s.group === g);
+    h += `<div class="nav-group"><div class="nav-head"><span><i class="dot" style="background:${g === '인사' ? 'var(--hr)' : 'var(--ga)'}"></i>${g}</span>${S.editMode ? `<button class="btn small" data-add-sheet="${g}">+ 추가</button>` : `<span>${list.length}</span>`}</div><nav class="nav">`;
+    h += list.map(s => `<a href="#/s/${esc(s.id)}" class="${route === '#/s/' + s.id ? 'active' : ''}"><span>${esc(s.title)}</span><small>${esc(s.cycle || '')}</small></a>`).join('');
+    h += `</nav></div>`;
+  }
+  $('#sidebar').innerHTML = h;
+  $$('[data-add-sheet]').forEach(b => b.onclick = () => addSheet(b.dataset.addSheet));
+}
+function renderUser() {
+  $('#userBtn').textContent = `${S.me.name || S.me.id} · ${ROLE[S.me.role] || ''}`;
+  $('#editToggleWrap').hidden = !canEdit();
+  $('#editToggle').checked = S.editMode;
+}
+
+// ───────────── views ─────────────
+function route() {
+  const hash = location.hash.replace(/^#/, '') || '/';
+  S.editing = null;
+  renderSidebar();
+  $('#sidebar').classList.remove('open');
+  const v = $('#view');
+  let m;
+  if ((m = hash.match(/^\/s\/([^/?#]+)(?:\/(.+))?/))) renderSheet(decodeURIComponent(m[1]), m[2]);
+  else if (hash.startsWith('/search')) renderSearch(decodeURIComponent((hash.split('q=')[1] || '')));
+  else if (hash === '/history') renderHistory();
+  else if (hash === '/settings') renderSettings();
+  else renderHome();
+  if (!m || !m[2]) v.scrollTop = 0;
+  v.focus({ preventScroll: true });
+}
+
+function contractExpiries() {
+  const c = sheetById('contracts'); if (!c) return [];
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const out = [];
+  for (const sec of c.sections) for (const line of (sec.body || '').split('\n')) {
+    if (!/^\s*\|/.test(line)) continue;
+    const m = line.match(/(\d{4}-\d{2}-\d{2})\s*~\s*(\d{4}-\d{2}-\d{2})/); if (!m) continue;
+    const cells = line.trim().replace(/^\||\|$/g, '').split('|').map(x => x.trim());
+    const end = new Date(m[2] + 'T00:00:00'); const days = Math.round((end - today) / 864e5);
+    const note = cells[4] || '';
+    out.push({ name: cells[1], what: cells[2], end: m[2], days, note });
+  }
+  return out.filter(x => x.days <= 90 && !/1개월씩/.test(x.note)).sort((a, b) => a.days - b.days);
+}
+
+function renderHome() {
+  const d = S.data;
+  const today = new Date();
+  const periods = [...new Set(d.schedule.map(x => x.period))];
+  const exp = contractExpiries();
+  const done = d.checklist.filter(x => x.done).length;
+  const pct = d.checklist.length ? Math.round(done / d.checklist.length * 100) : 0;
+  const tile = s => `<a class="tile ${s.group === '총무' ? 'ga' : ''}" href="#/s/${esc(s.id)}"><b>${esc(s.title)}</b><small>${esc(s.cycle || '')}</small></a>`;
+  const mustChange = S.me.mustChange;
+  $('#view').innerHTML = `<div class="wrap">
+    ${mustChange ? `<div class="warn-banner">초기 비밀번호를 사용 중입니다. <a href="#/settings">설정에서 비밀번호를 변경</a>해 주세요.${isAdmin() && !ghReady() ? ' (변경 내용 저장을 위해 GitHub 연결을 먼저 해 주세요.)' : ''}</div>` : ''}
+    ${S.editMode ? '<div class="edit-banner">편집 모드 — 각 영역의 <b>편집</b> 버튼으로 내용을 고치고, 하단 <b>GitHub에 저장</b>을 눌러야 반영됩니다.</div>' : ''}
+    <section class="hero"><div class="date">${today.toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })}</div>
+      <h1>${esc(d.title || '인사총무 인수인계')}</h1><div class="md">${md(d.intro)}</div>
+      ${S.editMode ? '<p><button class="btn small" id="editIntro">소개 편집</button></p>' : ''}</section>
+    <div class="grid2">
+      <div class="card"><h2>월간 업무 흐름 <span class="count">${d.schedule.length}건</span>${S.editMode ? '<button class="btn small" id="editSched">편집</button>' : ''}</h2>
+        <ul class="timeline">${periods.map(p => d.schedule.filter(x => x.period === p).map((x, i) => `<li><span class="when">${i ? '' : esc(p)}</span><a href="#/s/${esc(x.sheet)}">${esc(x.task)}</a></li>`).join('')).join('')}</ul></div>
+      <div>
+        <div class="card expiry" style="margin-bottom:14px"><h2>계약 만료 90일 이내 <span class="count">${exp.length}건</span></h2>
+          ${exp.length ? `<ul>${exp.map(x => `<li><div>${esc(x.name)}<small>${esc(x.what)} · ${esc(x.end)}</small></div><span class="d ${x.days < 0 ? 'over' : x.days <= 30 ? 'soon' : ''}">${x.days < 0 ? `만료 ${-x.days}일 경과` : x.days === 0 ? '오늘 만료' : `D-${x.days}`}</span></li>`).join('')}</ul>` : '<p class="muted">90일 이내 만료 예정인 계약이 없습니다.</p>'}
+          <p class="fine" style="margin:8px 0 0"><a href="#/s/contracts">계약연장 페이지</a>의 표에서 자동으로 계산합니다.</p></div>
+        <div class="card"><h2>인수인계 체크리스트 <span class="count">${done}/${d.checklist.length}</span>${S.editMode ? '<button class="btn small" id="addCheck">+ 항목</button>' : ''}</h2>
+          <div class="progress"><i style="width:${pct}%"></i></div>
+          <ul class="checklist">${d.checklist.map(c => `<li class="${c.done ? 'done' : ''}"><input type="checkbox" data-check="${esc(c.id)}" ${c.done ? 'checked' : ''} ${canEdit() ? '' : 'disabled'} aria-label="완료"><span>${esc(c.text)}</span>${S.editMode ? `<button class="icon-btn rm" data-rmcheck="${esc(c.id)}" aria-label="삭제">✕</button>` : ''}</li>`).join('')}</ul></div>
+      </div>
+    </div>
+    <div class="home-sec-title">인사</div><div class="tiles">${d.sheets.filter(s => s.group === '인사').map(tile).join('')}</div>
+    <div class="home-sec-title">총무</div><div class="tiles">${d.sheets.filter(s => s.group === '총무').map(tile).join('')}</div>
+  </div>`;
+  $$('[data-check]').forEach(cb => cb.onchange = () => { const c = d.checklist.find(x => x.id === cb.dataset.check); c.done = cb.checked; markDirty(`체크리스트 ${cb.checked ? '완료' : '해제'}: ${c.text}`); renderHome(); });
+  $$('[data-rmcheck]').forEach(b => b.onclick = () => { const c = d.checklist.find(x => x.id === b.dataset.rmcheck); d.checklist = d.checklist.filter(x => x !== c); markDirty(`체크리스트 삭제: ${c.text}`); renderHome(); });
+  const ac = $('#addCheck'); if (ac) ac.onclick = () => promptModal('체크리스트 항목 추가', '할 일', '', v => { d.checklist.push({ id: uid(), text: v, done: false }); markDirty(`체크리스트 추가: ${v}`); renderHome(); });
+  const ei = $('#editIntro'); if (ei) ei.onclick = () => textModal('홈 소개 편집', d.intro, v => { d.intro = v; markDirty('홈 소개 수정'); renderHome(); });
+  const es = $('#editSched'); if (es) es.onclick = editSchedule;
+}
+
+function promptModal(title, label, val, cb) {
+  modal(`<h2>${esc(title)}</h2><label>${esc(label)}<input id="pmv" value="${esc(val)}"></label><div class="actions"><button class="btn" data-x>취소</button><button class="btn primary" data-ok>확인</button></div>`, (box, close) => {
+    box.querySelector('[data-x]').onclick = close;
+    const ok = () => { const v = $('#pmv', box).value.trim(); if (v) { close(); cb(v); } };
+    box.querySelector('[data-ok]').onclick = ok; $('#pmv', box).onkeydown = e => { if (e.key === 'Enter') ok(); };
+  });
+}
+function textModal(title, val, cb) {
+  modal(`<h2>${esc(title)}</h2><textarea id="tmv" rows="12" style="font-family:var(--mono);font-size:13.5px">${esc(val)}</textarea><div class="actions"><button class="btn" data-x>취소</button><button class="btn primary" data-ok>적용</button></div>`, (box, close) => {
+    box.querySelector('[data-x]').onclick = close; box.querySelector('[data-ok]').onclick = () => { cb($('#tmv', box).value); close(); };
+  });
+  $('#modal .modal').style.maxWidth = '720px';
+}
+function editSchedule() {
+  const d = S.data;
+  const opts = d.sheets.map(s => `<option value="${esc(s.id)}">${esc(s.group)} · ${esc(s.title)}</option>`).join('');
+  const rowHtml = x => `<div class="srow" style="grid-template-columns:1fr 2fr 1.2fr auto"><input data-f="period" value="${esc(x.period)}" placeholder="시기"><input data-f="task" value="${esc(x.task)}" placeholder="할 일"><select data-f="sheet">${opts}</select><button class="icon-btn" data-rm>✕</button></div>`;
+  modal(`<h2>월간 업무 흐름 편집</h2><p class="fine">같은 '시기' 이름끼리 묶여 표시됩니다. 위에서부터 순서대로 보입니다.</p><div class="sec-rows" id="schedRows">${d.schedule.map(rowHtml).join('')}</div><button class="btn small" id="schedAdd">+ 행 추가</button><div class="actions"><button class="btn" data-x>취소</button><button class="btn primary" data-ok>적용</button></div>`, (box, close) => {
+    $('#modal .modal').style.maxWidth = '760px';
+    const rows = $('#schedRows', box);
+    $$('.srow', rows).forEach((r, i) => { $('select', r).value = d.schedule[i].sheet; });
+    rows.onclick = e => { if (e.target.matches('[data-rm]')) e.target.closest('.srow').remove(); };
+    $('#schedAdd', box).onclick = () => rows.insertAdjacentHTML('beforeend', rowHtml({ period: '', task: '', sheet: d.sheets[0].id }));
+    box.querySelector('[data-x]').onclick = close;
+    box.querySelector('[data-ok]').onclick = () => {
+      d.schedule = $$('.srow', rows).map(r => ({ period: $('[data-f=period]', r).value.trim(), task: $('[data-f=task]', r).value.trim(), sheet: $('[data-f=sheet]', r).value })).filter(x => x.task);
+      markDirty('월간 업무 흐름 수정'); close(); renderHome();
+    };
+  });
+}
+
+function sectionHtml(s, sec, idx) {
+  const editable = S.editMode;
+  const tools = editable ? `<span class="sec-tools"><button class="icon-btn" data-act="up" title="위로">↑</button><button class="icon-btn" data-act="down" title="아래로">↓</button><button class="btn small" data-act="edit">편집</button><button class="icon-btn" data-act="del" title="삭제">🗑</button></span>` : '';
+  const num = sec.kind === 'step' ? `<span class="num">${String(idx + 1).padStart(2, '0')}</span>` : '';
+  return `<section class="section ${sec.kind}" id="sec-${esc(sec.id)}" data-sec="${esc(sec.id)}">
+    <h2>${num}${esc(sec.title)}${tools}</h2>
+    <div class="md">${md(sec.body)}</div>
+    ${secretsHtml(sec.secrets)}
+    ${sec.images && sec.images.length ? `<div class="gallery">${sec.images.map(id => `<figure data-img="${esc(id)}"><span class="ph">불러오는 중…</span></figure>`).join('')}</div>` : ''}
+  </section>`;
+}
+function secretsHtml(list) {
+  if (!list || !list.length) return '';
+  return `<div class="secrets"><div class="secrets-head">🔒 계정 정보 <span style="font-weight:400">— 비밀번호는 눈 아이콘으로 표시</span></div>${list.map((k, i) => `
+    <div class="secret"><div class="svc">${esc(k.service)}${k.url ? `<a href="${esc(/^https?:\/\//.test(k.url) ? k.url : 'http://' + k.url)}" target="_blank" rel="noopener noreferrer">${esc(k.url)}</a>` : ''}${k.note ? `<small>${esc(k.note)}</small>` : ''}</div>
+      <div class="field">${k.id ? `<span class="lbl">ID</span><code>${esc(k.id)}</code><button class="icon-btn" data-copy="${esc(k.id)}" title="복사">⧉</button>` : ''}</div>
+      <div class="field">${k.pw ? `<span class="lbl">PW</span><code data-pw="${esc(k.pw)}">••••••••</code><button class="icon-btn" data-reveal title="보기">👁</button><button class="icon-btn" data-copy="${esc(k.pw)}" title="복사">⧉</button>` : ''}</div>
+    </div>`).join('')}</div>`;
+}
+function wireCommon(root) {
+  $$('[data-copy]', root).forEach(b => b.onclick = async () => { try { await navigator.clipboard.writeText(b.dataset.copy); toast('복사했습니다'); } catch { toast('복사 실패', true); } });
+  $$('[data-copy-pre]', root).forEach(b => b.onclick = async () => { try { await navigator.clipboard.writeText(b.nextElementSibling.textContent); toast('복사했습니다'); } catch { toast('복사 실패', true); } });
+  $$('[data-reveal]', root).forEach(b => b.onclick = () => { const c = b.previousElementSibling; const shown = c.textContent !== '••••••••'; c.textContent = shown ? '••••••••' : c.dataset.pw; if (!shown) setTimeout(() => { c.textContent = '••••••••'; }, 15000); });
+  $$('[data-img]', root).forEach(async fig => {
+    try { const url = await mediaUrl(fig.dataset.img); fig.innerHTML = `<img src="${url}" alt="" loading="lazy">` + (fig.dataset.rm != null ? '<button class="rm">삭제</button>' : ''); }
+    catch (e) { fig.innerHTML = '<span class="ph">이미지를 불러오지 못했습니다</span>'; }
+    fig.onclick = e => { if (e.target.closest('.rm')) return; const img = $('img', fig); if (img) openLightbox(img.src); };
+  });
+}
+function openLightbox(src) { const lb = $('#lightbox'); $('img', lb).src = src; lb.hidden = false; lb.onclick = () => lb.hidden = true; }
+
+function renderSheet(id, anchor) {
+  const s = sheetById(id);
+  if (!s) { $('#view').innerHTML = '<div class="wrap"><p>페이지를 찾을 수 없습니다. <a href="#/">홈으로</a></p></div>'; return; }
+  let stepIdx = 0;
+  const secs = s.sections.map(sec => sectionHtml(s, sec, sec.kind === 'step' ? stepIdx++ : 0)).join('');
+  $('#view').innerHTML = `<div class="wrap">
+    <div class="crumbs"><a href="#/">홈</a> / ${esc(s.group)}</div>
+    ${S.editMode ? '<div class="edit-banner">편집 모드 — 수정 후 하단 <b>GitHub에 저장</b>을 눌러야 모두에게 반영됩니다.</div>' : ''}
+    <div class="page-head"><h1>${esc(s.title)}${S.editMode ? `<span class="head-actions"><button class="btn small" id="metaEdit">정보 편집</button><button class="btn small danger" id="sheetDel">페이지 삭제</button></span>` : ''}</h1>
+      ${s.summary ? `<p class="summary">${esc(s.summary)}</p>` : ''}
+      <div class="chips"><span class="chip ${s.group === '총무' ? 'ga' : ''}">${esc(s.group)}</span>${s.cycle ? `<span class="chip cycle">🗓 ${esc(s.cycle)}</span>` : ''}</div></div>
+    ${s.sections.length > 2 ? `<nav class="toc">${s.sections.map(x => `<a href="#/s/${esc(s.id)}/${esc(x.id)}" class="${x.kind === 'memo' ? 'memo' : ''}">${esc(x.title)}</a>`).join('')}</nav>` : ''}
+    <div id="secs">${secs}</div>
+    ${S.editMode ? `<div class="add-sec"><button class="btn" data-add="step">+ 절차 섹션</button><button class="btn" data-add="info">+ 참고 섹션</button><button class="btn" data-add="memo">+ 메모 섹션</button></div>` : ''}
+  </div>`;
+  wireCommon($('#view'));
+  if (anchor) { const el = document.getElementById('sec-' + anchor); el && el.scrollIntoView({ block: 'start' }); }
+  $$('#view .toc a').forEach(a => a.onclick = e => { e.preventDefault(); const el = document.getElementById('sec-' + a.getAttribute('href').split('/').pop()); el && el.scrollIntoView({ behavior: 'smooth', block: 'start' }); });
+  if (!S.editMode) return;
+  $$('.section [data-act]').forEach(b => b.onclick = () => {
+    const secId = b.closest('[data-sec]').dataset.sec, i = s.sections.findIndex(x => x.id === secId), sec = s.sections[i];
+    const act = b.dataset.act;
+    if (act === 'edit') return openEditor(s, sec);
+    if (act === 'up' && i > 0) { [s.sections[i - 1], s.sections[i]] = [s.sections[i], s.sections[i - 1]]; markDirty(`${s.title}: 섹션 순서 변경`); }
+    if (act === 'down' && i < s.sections.length - 1) { [s.sections[i + 1], s.sections[i]] = [s.sections[i], s.sections[i + 1]]; markDirty(`${s.title}: 섹션 순서 변경`); }
+    if (act === 'del') return confirmModal('섹션 삭제', `"${sec.title}" 섹션을 삭제할까요? 저장 전에는 되돌리기로 복구할 수 있습니다.`, '삭제', true).then(ok => { if (ok) { s.sections.splice(i, 1); markDirty(`${s.title}: "${sec.title}" 섹션 삭제`); renderSheet(s.id); } });
+    renderSheet(s.id);
+  });
+  $$('[data-add]').forEach(b => b.onclick = () => {
+    const kind = b.dataset.add;
+    const sec = { id: uid(), title: kind === 'memo' ? '메모' : '새 섹션', kind, body: '', images: [], secrets: [] };
+    s.sections.push(sec); openEditor(s, sec, true);
+  });
+  $('#metaEdit').onclick = () => editMeta(s);
+  $('#sheetDel').onclick = () => confirmModal('페이지 삭제', `"${s.title}" 페이지 전체를 삭제할까요?`, '삭제', true).then(ok => { if (ok) { S.data.sheets = S.data.sheets.filter(x => x !== s); markDirty(`"${s.title}" 페이지 삭제`); location.hash = '#/'; } });
+}
+
+function editMeta(s, isNew) {
+  modal(`<h2>${isNew ? '새 업무 페이지' : '페이지 정보 편집'}</h2>
+    <label>업무명<input id="mTitle" value="${esc(s.title)}"></label>
+    <label>분류<select id="mGroup"><option>인사</option><option>총무</option></select></label>
+    <label>주기 · 시기<input id="mCycle" value="${esc(s.cycle || '')}" placeholder="예: 익월 5일까지 기안"></label>
+    <label>한 줄 요약<textarea id="mSum" rows="3">${esc(s.summary || '')}</textarea></label>
+    <div class="actions"><button class="btn" data-x>취소</button><button class="btn primary" data-ok>적용</button></div>`, (box, close) => {
+    $('#mGroup', box).value = s.group;
+    box.querySelector('[data-x]').onclick = () => { close(); if (isNew) { S.data.sheets = S.data.sheets.filter(x => x !== s); } };
+    box.querySelector('[data-ok]').onclick = () => {
+      const t = $('#mTitle', box).value.trim(); if (!t) return;
+      Object.assign(s, { title: t, group: $('#mGroup', box).value, cycle: $('#mCycle', box).value.trim(), summary: $('#mSum', box).value.trim() });
+      markDirty(isNew ? `"${t}" 페이지 추가` : `"${t}" 페이지 정보 수정`); close();
+      if (isNew) location.hash = '#/s/' + s.id; else route();
+    };
+  });
+}
+function addSheet(group) {
+  const s = { id: 'p-' + uid(), title: '', group, cycle: '', summary: '', sections: [] };
+  S.data.sheets.push(s); editMeta(s, true);
+}
+
+// section editor
+function openEditor(sheet, sec, isNew) {
+  const el = document.getElementById('sec-' + sec.id);
+  const draft = { title: sec.title, kind: sec.kind, body: sec.body, secrets: (sec.secrets || []).map(x => ({ ...x })), images: [...(sec.images || [])] };
+  const box = document.createElement('div'); box.className = 'editor'; box.id = 'sec-' + sec.id;
+  const secRow = k => `<div class="srow"><input data-f="service" value="${esc(k.service)}" placeholder="서비스명"><input data-f="id" value="${esc(k.id)}" placeholder="ID"><input data-f="pw" value="${esc(k.pw)}" placeholder="비밀번호" type="password" autocomplete="new-password"><input data-f="url" value="${esc(k.url)}" placeholder="URL"><input data-f="note" value="${esc(k.note)}" placeholder="메모"><button class="icon-btn" data-rm>✕</button></div>`;
+  box.innerHTML = `
+    <div class="row"><label>섹션 제목<input id="eTitle" value="${esc(draft.title)}"></label>
+      <label style="flex:0 0 160px">유형<select id="eKind"><option value="step">절차</option><option value="info">참고</option><option value="memo">회의 메모</option></select></label></div>
+    <div class="tabs"><button class="btn small on" data-tab="write">작성</button><button class="btn small" data-tab="preview">미리보기</button>
+      <span class="hint">- 목록 · 1. 번호 · **굵게** · &gt; 강조 · | 표 | · \`\`\` 양식 블록</span></div>
+    <textarea id="eBody" spellcheck="false">${esc(draft.body)}</textarea><div class="preview md" hidden></div>
+    <h3>🔒 계정 정보 (비밀번호는 화면에서 가려지고, 저장 시 암호화)</h3>
+    <div class="sec-rows" id="eSecrets">${draft.secrets.map(secRow).join('')}</div>
+    <button class="btn small" id="eAddSecret">+ 계정 추가</button>
+    <h3>이미지</h3>
+    <div class="gallery" id="eImgs"></div>
+    <div class="dropzone" id="eDrop">이미지를 끌어다 놓거나, 클립보드 스크린샷을 <b>Ctrl+V</b>로 붙여넣거나, <label style="display:inline;color:var(--accent-2);cursor:pointer;font-size:13px">파일 선택<input type="file" id="eFile" accept="image/*" multiple hidden></label></div>
+    <div class="actions"><button class="btn" data-cancel>취소</button><button class="btn primary" data-apply>적용</button></div>`;
+  el.replaceWith(box);
+  $('#eKind', box).value = draft.kind;
+  box.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  const drawImgs = () => {
+    const g = $('#eImgs', box);
+    g.innerHTML = draft.images.map(id => `<figure data-img="${esc(id)}" data-rm><span class="ph">…</span></figure>`).join('') || '<span class="fine">이미지 없음</span>';
+    wireCommon(g);
+    g.onclick = e => { const b = e.target.closest('.rm'); if (b) { const id = b.closest('figure').dataset.img; draft.images = draft.images.filter(x => x !== id); drawImgs(); } };
+  };
+  drawImgs();
+  $$('[data-tab]', box).forEach(t => t.onclick = () => {
+    $$('[data-tab]', box).forEach(x => x.classList.toggle('on', x === t));
+    const pv = t.dataset.tab === 'preview'; $('#eBody', box).hidden = pv; const p = $('.preview', box); p.hidden = !pv; if (pv) p.innerHTML = md($('#eBody', box).value);
+  });
+  $('#eAddSecret', box).onclick = () => $('#eSecrets', box).insertAdjacentHTML('beforeend', secRow({}));
+  $('#eSecrets', box).onclick = e => { if (e.target.matches('[data-rm]')) e.target.closest('.srow').remove(); };
+  const addFiles = async files => {
+    for (const f of files) {
+      if (!f.type.startsWith('image/')) continue;
+      try { const id = 'u' + uid(); const bytes = await shrinkImage(f); S.pendingMedia.set(id, await encryptMedia(id, bytes)); draft.images.push(id); }
+      catch (e) { toast('이미지 처리 실패: ' + e.message, true); }
+    }
+    drawImgs();
+  };
+  $('#eFile', box).onchange = e => addFiles([...e.target.files]);
+  const dz = $('#eDrop', box);
+  dz.ondragover = e => { e.preventDefault(); dz.classList.add('over'); };
+  dz.ondragleave = () => dz.classList.remove('over');
+  dz.ondrop = e => { e.preventDefault(); dz.classList.remove('over'); addFiles([...e.dataTransfer.files]); };
+  box.onpaste = e => { const files = [...(e.clipboardData?.files || [])].filter(f => f.type.startsWith('image/')); if (files.length) { e.preventDefault(); addFiles(files); } };
+  S.editing = sec.id;
+  box.querySelector('[data-cancel]').onclick = () => { if (isNew) sheet.sections = sheet.sections.filter(x => x !== sec); S.editing = null; renderSheet(sheet.id); };
+  box.querySelector('[data-apply]').onclick = () => {
+    sec.title = $('#eTitle', box).value.trim() || '제목 없음';
+    sec.kind = $('#eKind', box).value;
+    sec.body = $('#eBody', box).value;
+    sec.secrets = $$('#eSecrets .srow', box).map(r => Object.fromEntries($$('input', r).map(i => [i.dataset.f, i.value.trim()]))).filter(k => k.service || k.id || k.pw);
+    sec.images = draft.images;
+    S.editing = null;
+    markDirty(`${sheet.title}: "${sec.title}" ${isNew ? '추가' : '수정'}`);
+    renderSheet(sheet.id, sec.id);
+  };
+  $('#eTitle', box).focus();
+}
+async function shrinkImage(file) {
+  const bmp = await createImageBitmap(file);
+  const max = 1600, sc = Math.min(1, max / bmp.width);
+  const c = document.createElement('canvas'); c.width = Math.round(bmp.width * sc); c.height = Math.round(bmp.height * sc);
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  let blob = await new Promise(r => c.toBlob(r, 'image/webp', 0.8));
+  if (!blob || blob.type !== 'image/webp') blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.85));
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+// search
+function renderSearch(q) {
+  const qq = q.trim().toLowerCase();
+  $('#searchInput').value = q;
+  const hits = [];
+  if (qq) for (const s of S.data.sheets) {
+    if (s.title.toLowerCase().includes(qq) || (s.summary || '').toLowerCase().includes(qq)) hits.push({ s, sec: null, text: s.summary || '' });
+    for (const sec of s.sections) {
+      const hay = [sec.title, plain(sec.body), ...(sec.secrets || []).map(k => `${k.service} ${k.url} ${k.note}`)].join(' ');
+      const at = hay.toLowerCase().indexOf(qq);
+      if (at >= 0) hits.push({ s, sec, text: hay.slice(Math.max(0, at - 50), at + 90) });
+    }
+  }
+  const hl = t => esc(t).replace(new RegExp(esc(q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), m => `<mark>${m}</mark>`);
+  $('#view').innerHTML = `<div class="wrap"><div class="page-head"><h1>“${esc(q)}” 검색 결과</h1><p class="summary">${hits.length}건</p></div>
+    ${hits.map(h => `<a class="result" href="#/s/${esc(h.s.id)}${h.sec ? '/' + esc(h.sec.id) : ''}"><div class="where">${esc(h.s.group)} › ${esc(h.s.title)}${h.sec ? ' › ' + esc(h.sec.title) : ''}</div><div class="snip">${hl(h.text)}</div></a>`).join('') || '<p class="muted">찾는 내용이 없습니다.</p>'}</div>`;
+}
+
+function renderHistory() {
+  const h = S.data.history || [];
+  $('#view').innerHTML = `<div class="wrap"><div class="page-head"><h1>변경 이력</h1><p class="summary">최근 ${h.length}건 · 저장된 변경은 GitHub 커밋 기록에도 남습니다.</p></div>
+    <ul class="hist">${h.map(x => `<li><time>${esc(fmtDate(x.at))}</time><b>${esc(x.user)}</b><span>${esc(x.action)}</span></li>`).join('')}</ul></div>`;
+}
+
+// settings
+function pwPolicy(pw) { return pw.length >= 10 && /[A-Za-z]/.test(pw) && /\d/.test(pw); }
+function renderSettings() {
+  const g = gh(), guess = guessRepo();
+  const users = S.data.users || [];
+  $('#view').innerHTML = `<div class="wrap"><div class="page-head"><h1>설정 · 계정</h1></div>
+    <section class="section"><h2>내 계정</h2>
+      <p class="muted" style="margin:0 0 12px">${esc(S.me.name)} (${esc(S.me.id)}) · ${ROLE[S.me.role]}</p>
+      <div class="form-grid"><label>현재 비밀번호<input type="password" id="pwOld" autocomplete="current-password"></label><span></span>
+      <label>새 비밀번호<input type="password" id="pwNew" autocomplete="new-password"></label><label>새 비밀번호 확인<input type="password" id="pwNew2" autocomplete="new-password"></label></div>
+      <p class="fine">10자 이상, 영문과 숫자 포함. 비밀번호는 이 기기에서만 처리되고 서버로 전송되지 않습니다.</p>
+      <button class="btn primary" id="pwChange">비밀번호 변경</button></section>
+    ${isAdmin() ? `
+    <section class="section"><h2>GitHub 연결 (저장)</h2>
+      <p style="margin-top:0">편집 내용을 저장하려면 이 저장소에만 쓰기 권한이 있는 토큰이 필요합니다. 토큰은 내용과 함께 <b>암호화되어</b> 저장되므로 로그인한 편집자만 사용할 수 있습니다.</p>
+      <ol class="steps"><li>GitHub → Settings → Developer settings → <b>Fine-grained personal access tokens</b> → Generate new token</li>
+        <li>Repository access: <b>Only select repositories</b> → 이 저장소 하나만 선택</li>
+        <li>Permissions → Repository permissions → <b>Contents: Read and write</b> (그 외는 모두 No access)</li>
+        <li>만료일은 1년 이내 권장 → 생성된 토큰을 아래에 붙여넣기</li></ol>
+      <div class="form-grid"><label>소유자(owner)<input id="gOwner" value="${esc(g.owner || guess.owner || '')}"></label><label>저장소(repo)<input id="gRepo" value="${esc(g.repo || guess.repo || '')}"></label>
+      <label>브랜치<input id="gBranch" value="${esc(g.branch || 'main')}"></label><label>토큰<input id="gToken" type="password" value="${esc(g.token || '')}" autocomplete="off" placeholder="github_pat_…"></label></div>
+      <p><button class="btn" id="gTest">연결 테스트</button> <button class="btn primary" id="gSave">적용 후 저장</button> <span id="gMsg" class="fine"></span></p></section>
+    <section class="section"><h2>사용자 관리</h2>
+      <table class="users"><thead><tr><th>아이디</th><th>이름</th><th>권한</th><th></th></tr></thead><tbody>
+      ${users.map(u => `<tr><td>${esc(u.id)}</td><td>${esc(u.name)}</td><td>${ROLE[u.role]}</td><td style="text-align:right">${u.h !== S.me.h ? `<button class="btn small" data-reset="${esc(u.h)}">비밀번호 재설정</button> <button class="btn small danger" data-deluser="${esc(u.h)}">삭제</button>` : '<span class="fine">나</span>'}</td></tr>`).join('')}
+      </tbody></table>
+      <p><button class="btn" id="addUser">+ 사용자 추가</button></p>
+      <p class="fine">편집자는 내용 수정, 열람자는 보기만 가능합니다. 사용자를 삭제하면 그 아이디로는 더 이상 로그인할 수 없습니다. 퇴사 등으로 접근을 완전히 막아야 한다면, 그 사람이 알던 공용 계정 비밀번호도 함께 바꿔 주세요.</p></section>` : ''}
+    <section class="section info"><h2>보안 안내</h2><div class="md">${md(`- 저장소에는 **암호화된 파일만** 올라가며, 본문·계정 정보·이미지 모두 로그인 비밀번호 없이는 읽을 수 없습니다 (AES-256-GCM, PBKDF2 60만 회).
+- 로그인 상태는 이 브라우저 탭에만 유지되고, **30분간 활동이 없으면 자동 로그아웃**됩니다.
+- 비밀번호를 잊으면 관리자가 재설정해야 합니다. 관리자 비밀번호를 잊으면 복구할 수 없으니 안전한 곳에 보관하세요.
+- 공용 PC에서는 사용 후 꼭 로그아웃하세요.`)}</div></section></div>`;
+
+  $('#pwChange').onclick = async () => {
+    const o = $('#pwOld').value, n = $('#pwNew').value, n2 = $('#pwNew2').value;
+    if (n !== n2) return toast('새 비밀번호가 서로 다릅니다', true);
+    if (!pwPolicy(n)) return toast('10자 이상, 영문과 숫자를 포함하세요', true);
+    const u = S.vault.users.find(x => x.h === S.me.h);
+    try { const kek = await deriveKek(o, b64.from(u.salt), u.iter || ITER); await aesDec(kek, b64.from(u.iv), b64.from(u.wk), 'hrv-user:' + u.h); }
+    catch { return toast('현재 비밀번호가 틀립니다', true); }
+    const w = await wrapForUser(S.me.h, n, S.dekRaw);
+    S.vault.users = S.vault.users.map(x => x.h === S.me.h ? w : x);
+    const meta = S.data.users.find(x => x.h === S.me.h); if (meta) delete meta.mustChange; S.me = meta || S.me;
+    if (!ghReady()) { toast('GitHub 연결 후 저장해야 비밀번호 변경이 반영됩니다', true); markDirty('비밀번호 변경'); return; }
+    await saveVaultOnly(`${S.me.name} 비밀번호 변경`);
+    ['#pwOld', '#pwNew', '#pwNew2'].forEach(s => $(s).value = '');
+  };
+  if (!isAdmin()) return;
+  const readG = () => ({ owner: $('#gOwner').value.trim(), repo: $('#gRepo').value.trim(), branch: $('#gBranch').value.trim() || 'main', token: $('#gToken').value.trim() });
+  $('#gTest').onclick = async () => {
+    const prev = S.data.settings.github; S.data.settings.github = readG();
+    try { const r = await ghApi(''); const j = await r.json(); $('#gMsg').textContent = r.ok ? (j.permissions && j.permissions.push ? '✅ 연결됨 (쓰기 가능)' : '⚠️ 읽기만 가능 — Contents 쓰기 권한 확인') : `❌ ${r.status} ${j.message || ''}`; }
+    catch (e) { $('#gMsg').textContent = '❌ ' + e.message; }
+    finally { S.data.settings.github = prev; }
+  };
+  $('#gSave').onclick = async () => { S.data.settings.github = readG(); markDirty('GitHub 연결 설정 변경'); await saveAll(); };
+  $('#addUser').onclick = () => modal(`<h2>사용자 추가</h2>
+    <label>아이디<input id="nuId" autocapitalize="off" spellcheck="false"></label><label>이름<input id="nuName"></label>
+    <label>권한<select id="nuRole"><option value="viewer">열람자</option><option value="editor" selected>편집자</option><option value="admin">관리자</option></select></label>
+    <label>임시 비밀번호<input id="nuPw" type="text" value="${esc(genPw())}"></label><p class="fine">임시 비밀번호를 본인에게 따로 전달하고, 첫 로그인 후 변경하도록 안내하세요.</p>
+    <div class="actions"><button class="btn" data-x>취소</button><button class="btn primary" data-ok>추가 후 저장</button></div>`, (box, close) => {
+    box.querySelector('[data-x]').onclick = close;
+    box.querySelector('[data-ok]').onclick = async () => {
+      const id = $('#nuId', box).value.trim(), name = $('#nuName', box).value.trim() || id, role = $('#nuRole', box).value, pw = $('#nuPw', box).value;
+      if (!/^[a-zA-Z0-9._-]{3,}$/.test(id)) return toast('아이디는 영문/숫자 3자 이상', true);
+      if (!pwPolicy(pw)) return toast('비밀번호: 10자 이상, 영문+숫자', true);
+      const h = await userHash(id); if (S.vault.users.some(x => x.h === h)) return toast('이미 있는 아이디입니다', true);
+      S.vault.users.push(await wrapForUser(h, pw, S.dekRaw));
+      S.data.users.push({ h, id, name, role, mustChange: true });
+      close(); await saveVaultOnly(`사용자 추가: ${name} (${ROLE[role]})`); renderSettings();
+    };
+  });
+  $$('[data-deluser]').forEach(b => b.onclick = async () => {
+    const u = S.data.users.find(x => x.h === b.dataset.deluser);
+    if (!await confirmModal('사용자 삭제', `${u.name}(${u.id}) 계정을 삭제할까요?`, '삭제', true)) return;
+    S.vault.users = S.vault.users.filter(x => x.h !== u.h); S.data.users = S.data.users.filter(x => x.h !== u.h);
+    await saveVaultOnly(`사용자 삭제: ${u.name}`); renderSettings();
+  });
+  $$('[data-reset]').forEach(b => b.onclick = () => {
+    const u = S.data.users.find(x => x.h === b.dataset.reset);
+    promptModal(`${u.name} 비밀번호 재설정`, '새 임시 비밀번호', genPw(), async pw => {
+      if (!pwPolicy(pw)) return toast('비밀번호: 10자 이상, 영문+숫자', true);
+      const w = await wrapForUser(u.h, pw, S.dekRaw); S.vault.users = S.vault.users.map(x => x.h === u.h ? w : x); u.mustChange = true;
+      await saveVaultOnly(`비밀번호 재설정: ${u.name}`);
+    });
+  });
+}
+function genPw() { const a = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789'; const r = rand(14); return [...r].map(x => a[x % a.length]).join('').replace(/^(.{4})(.{5})(.{5})$/, '$1-$2-$3') + '7'; }
+
+// ───────────── boot ─────────────
+async function showApp() {
+  $('#login').hidden = true; $('#app').hidden = false;
+  renderUser(); route();
+  // offer draft restore
+  try {
+    const raw = localStorage.getItem(DKEY);
+    if (raw && canEdit()) {
+      const d = JSON.parse(raw);
+      if (d.base === S.vault.data.iv) {
+        const data = await decryptData(d);
+        if (JSON.stringify(data) !== S.saved && await confirmModal('저장하지 않은 편집 내용이 있습니다', `${fmtDate(d.at)}에 이 기기에서 편집하다 저장하지 않은 내용이 있습니다. 불러올까요? (새로 추가한 이미지는 포함되지 않습니다)`, '불러오기')) {
+          S.data = data; markDirty(); route();
+        } else localStorage.removeItem(DKEY);
+      } else localStorage.removeItem(DKEY);
+    }
+  } catch { localStorage.removeItem(DKEY); }
+}
+async function boot() {
+  if (!window.crypto || !crypto.subtle || typeof CompressionStream === 'undefined') {
+    document.body.innerHTML = '<p style="padding:40px">이 브라우저는 지원되지 않습니다. 최신 Chrome, Edge, Safari를 사용해 주세요.</p>'; return;
+  }
+  try { S.vault = await loadVaultPublic(); } catch (e) { document.body.innerHTML = `<p style="padding:40px">${esc(e.message)}</p>`; return; }
+  const sess = JSON.parse(sessionStorage.getItem(SKEY) || 'null');
+  if (sess && Date.now() - sess.t < IDLE_MS * 16) {
+    try { await openWith(b64.from(sess.k), sess.h); return showApp(); } catch { sessionStorage.removeItem(SKEY); }
+  }
+  $('#login').hidden = false; $('#loginId').focus();
+}
+let fails = 0;
+$('#loginForm').onsubmit = async e => {
+  e.preventDefault();
+  const btn = $('#loginBtn'), msg = $('#loginMsg');
+  if (fails >= 5) { msg.textContent = '잠시 후 다시 시도하세요.'; return; }
+  btn.disabled = true; btn.textContent = '확인 중…'; msg.textContent = '';
+  try { await login($('#loginId').value, $('#loginPw').value); $('#loginPw').value = ''; fails = 0; showApp(); }
+  catch (err) {
+    fails++; msg.textContent = err.message === 'bad' ? '아이디 또는 비밀번호가 올바르지 않습니다.' : '오류: ' + err.message;
+    if (fails >= 5) setTimeout(() => { fails = 0; msg.textContent = ''; }, 60000);
+  } finally { btn.disabled = false; btn.textContent = '로그인'; }
+};
+$('#logoutBtn').onclick = async () => { if (S.dirty && !await confirmModal('저장하지 않은 변경', '저장하지 않은 변경이 있습니다. 로그아웃할까요? (텍스트 변경은 이 기기에 임시 보관됩니다)', '로그아웃')) return; if (S.dirty) await saveDraft(); S.dirty = false; logout(); };
+$('#userBtn').onclick = e => { e.stopPropagation(); $('#userMenu').hidden = !$('#userMenu').hidden; };
+document.addEventListener('click', () => { $('#userMenu').hidden = true; });
+$('#menuBtn').onclick = () => $('#sidebar').classList.toggle('open');
+$('#editToggle').onchange = e => { if (S.editing && !e.target.checked) { e.target.checked = true; return toast('편집 중인 섹션을 먼저 적용하거나 취소하세요', true); } S.editMode = e.target.checked; route(); };
+$('#saveBtn').onclick = saveAll;
+$('#discardBtn').onclick = async () => { if (!await confirmModal('변경 되돌리기', '저장하지 않은 모든 변경을 버리고 마지막 저장 상태로 돌아갈까요?', '되돌리기', true)) return; S.data = JSON.parse(S.saved); S.pendingMedia.clear(); localStorage.removeItem(DKEY); markDirty(); route(); };
+let sTimer;
+$('#searchInput').oninput = e => { clearTimeout(sTimer); sTimer = setTimeout(() => { const q = e.target.value.trim(); location.hash = q ? '#/search?q=' + encodeURIComponent(q) : '#/'; }, 250); };
+addEventListener('hashchange', () => { if (!S.me) return; if (S.editing && !confirm('편집 중인 섹션이 있습니다. 적용하지 않고 이동할까요?')) return; route(); });
+addEventListener('keydown', e => { if (e.key === 'Escape') { $('#lightbox').hidden = true; } });
+boot();
