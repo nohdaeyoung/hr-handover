@@ -215,13 +215,26 @@ function markDirty(action) {
   S.dirty = JSON.stringify(S.data) !== S.saved || S.pendingMedia.size > 0;
   $('#savebar').hidden = !S.dirty;
   clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 800);
+  if (S.dirty && ghReady()) scheduleAutosave();
+}
+// changes outside the section editor (order, delete, checklist…) are saved automatically shortly after the last change
+let autoTimer, saving = false;
+function scheduleAutosave(ms = 2500) {
+  clearTimeout(autoTimer);
+  autoTimer = setTimeout(async () => {
+    if (!S.dirty || !ghReady()) return;
+    if (S.editing || saving || !$('#modal').hidden) return scheduleAutosave(2000);
+    await saveAll();
+  }, ms);
 }
 addEventListener('beforeunload', e => { if (S.dirty) { e.preventDefault(); e.returnValue = ''; } });
 
 // ───────────── save ─────────────
 async function saveAll() {
   if (!ghReady()) { openGithubHelp(); return false; }
-  const btn = $('#saveBtn'); btn.disabled = true; btn.textContent = '저장 중…';
+  if (saving) return false;
+  saving = true; clearTimeout(autoTimer);
+  const btn = $('#saveBtn'); btn.disabled = true; btn.textContent = '저장 중…'; $('#saveMsg').textContent = 'GitHub에 저장하는 중…';
   try {
     const cur = await ghGetFile('vault.json');
     if (cur) {
@@ -245,7 +258,7 @@ async function saveAll() {
     console.error(e);
     toast(e.status === 401 || e.status === 403 ? 'GitHub 토큰 권한을 확인하세요 (설정)' : '저장 실패: ' + e.message, true);
     return false;
-  } finally { btn.disabled = false; btn.textContent = 'GitHub에 저장'; }
+  } finally { saving = false; btn.disabled = false; btn.textContent = 'GitHub에 저장'; $('#saveMsg').textContent = '저장되지 않은 변경이 있습니다'; }
 }
 async function saveVaultOnly(msg) { // used for user/password changes — same path
   markDirty(msg); await saveAll();
@@ -334,7 +347,7 @@ function renderHome() {
   const mustChange = S.me.mustChange;
   $('#view').innerHTML = `<div class="wrap">
     ${mustChange ? `<div class="warn-banner">초기 비밀번호를 사용 중입니다. <a href="#/settings">설정에서 비밀번호를 변경</a>해 주세요.${isAdmin() && !ghReady() ? ' (변경 내용 저장을 위해 GitHub 연결을 먼저 해 주세요.)' : ''}</div>` : ''}
-    ${S.editMode ? '<div class="edit-banner">편집 모드 — 각 영역의 <b>편집</b> 버튼으로 내용을 고치고, 하단 <b>GitHub에 저장</b>을 눌러야 반영됩니다.</div>' : ''}
+    ${S.editMode ? `<div class="edit-banner">편집 모드 — ${ghReady() ? '섹션 편집 후 <b>저장</b>을 누르면 바로 반영되고, 순서 변경·삭제·체크리스트는 자동 저장됩니다.' : '아직 GitHub 연결 전이라 변경 내용이 이 기기에만 보관됩니다. 설정에서 연결해 주세요.'}</div>` : ''}
     <section class="hero"><div class="date">${today.toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })}</div>
       <h1>${esc(d.title || '인사총무 인수인계')}</h1><div class="md">${md(d.intro)}</div>
       ${S.editMode ? '<p><button class="btn small" id="editIntro">소개 편집</button></p>' : ''}</section>
@@ -429,7 +442,7 @@ function renderSheet(id, anchor) {
   const secs = s.sections.map(sec => sectionHtml(s, sec, sec.kind === 'step' ? stepIdx++ : 0)).join('');
   $('#view').innerHTML = `<div class="wrap">
     <div class="crumbs"><a href="#/">홈</a> / ${esc(s.group)}</div>
-    ${S.editMode ? '<div class="edit-banner">편집 모드 — 수정 후 하단 <b>GitHub에 저장</b>을 눌러야 모두에게 반영됩니다.</div>' : ''}
+    ${S.editMode ? `<div class="edit-banner">편집 모드 — ${ghReady() ? '섹션 편집 후 <b>저장</b>을 누르면 바로 반영되고, 순서 변경·삭제는 자동 저장됩니다.' : '아직 GitHub 연결 전이라 변경 내용이 이 기기에만 보관됩니다. 설정에서 연결해 주세요.'}</div>` : ''}
     <div class="page-head"><h1>${esc(s.title)}${S.editMode ? `<span class="head-actions"><button class="btn small" id="metaEdit">정보 편집</button><button class="btn small danger" id="sheetDel">페이지 삭제</button></span>` : ''}</h1>
       ${s.summary ? `<p class="summary">${esc(s.summary)}</p>` : ''}
       <div class="chips"><span class="chip ${s.group === '총무' ? 'ga' : ''}">${esc(s.group)}</span>${s.cycle ? `<span class="chip cycle">🗓 ${esc(s.cycle)}</span>` : ''}</div></div>
@@ -499,7 +512,7 @@ function openEditor(sheet, sec, isNew) {
     <h3>이미지</h3>
     <div class="gallery" id="eImgs"></div>
     <div class="dropzone" id="eDrop">이미지를 끌어다 놓거나, 클립보드 스크린샷을 <b>Ctrl+V</b>로 붙여넣거나, <label style="display:inline;color:var(--accent-2);cursor:pointer;font-size:13px">파일 선택<input type="file" id="eFile" accept="image/*" multiple hidden></label></div>
-    <div class="actions"><button class="btn" data-cancel>취소</button><button class="btn primary" data-apply>적용</button></div>`;
+    <div class="actions"><button class="btn" data-cancel>취소</button><button class="btn primary" data-apply>${ghReady() ? '저장' : '적용'}</button></div>`;
   el.replaceWith(box);
   $('#eKind', box).value = draft.kind;
   box.scrollIntoView({ block: 'start', behavior: 'smooth' });
@@ -532,15 +545,17 @@ function openEditor(sheet, sec, isNew) {
   box.onpaste = e => { const files = [...(e.clipboardData?.files || [])].filter(f => f.type.startsWith('image/')); if (files.length) { e.preventDefault(); addFiles(files); } };
   S.editing = sec.id;
   box.querySelector('[data-cancel]').onclick = () => { if (isNew) sheet.sections = sheet.sections.filter(x => x !== sec); S.editing = null; renderSheet(sheet.id); };
-  box.querySelector('[data-apply]').onclick = () => {
+  box.querySelector('[data-apply]').onclick = async () => {
     sec.title = $('#eTitle', box).value.trim() || '제목 없음';
     sec.kind = $('#eKind', box).value;
     sec.body = $('#eBody', box).value;
     sec.secrets = $$('#eSecrets .srow', box).map(r => Object.fromEntries($$('input', r).map(i => [i.dataset.f, i.value.trim()]))).filter(k => k.service || k.id || k.pw);
     sec.images = draft.images;
     S.editing = null;
+    clearTimeout(autoTimer);
     markDirty(`${sheet.title}: "${sec.title}" ${isNew ? '추가' : '수정'}`);
     renderSheet(sheet.id, sec.id);
+    if (ghReady()) await saveAll();
   };
   $('#eTitle', box).focus();
 }
