@@ -2,6 +2,7 @@
  * All content lives in vault.json (AES-256-GCM, key unwrapped by PBKDF2 from each user's password)
  * and media/*.bin (AES-256-GCM). Nothing readable is stored in the repository. */
 'use strict';
+if (window.top !== window.self) { document.documentElement.innerHTML = ''; throw new Error('framed'); }
 
 // ───────────── crypto ─────────────
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -23,11 +24,22 @@ async function aesDec(key, iv, ct, aad) { return new Uint8Array(await subtle.dec
 async function gzip(u8) { return new Uint8Array(await new Response(new Blob([u8]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer()); }
 async function gunzip(u8) { return new Uint8Array(await new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()); }
 const ITER = 600000;
-async function wrapForUser(h, pw, dekRaw) {
+async function wrapForUserKey(h, pw, dekRaw, token) {
   const salt = rand(16); const kek = await deriveKek(pw, salt, ITER);
   const { iv, ct } = await aesEnc(kek, dekRaw, 'hrv-user:' + h);
-  return { h, salt: b64.to(salt), iter: ITER, iv: b64.to(iv), wk: b64.to(ct) };
+  const e = { h, salt: b64.to(salt), iter: ITER, iv: b64.to(iv), wk: b64.to(ct) };
+  if (token) { const t = await aesEnc(kek, enc.encode(token), 'hrv-token:' + h); e.tk = { iv: b64.to(t.iv), ct: b64.to(t.ct) }; }
+  return e;
 }
+async function unlockUser(u, pw) { // returns {raw, kek, token}
+  const kek = await deriveKek(pw, b64.from(u.salt), u.iter || ITER);
+  const raw = await aesDec(kek, b64.from(u.iv), b64.from(u.wk), 'hrv-user:' + u.h);
+  let token = '';
+  if (u.tk) { try { token = dec.decode(await aesDec(kek, b64.from(u.tk.iv), b64.from(u.tk.ct), 'hrv-token:' + u.h)); } catch {} }
+  return { raw, kek, token };
+}
+async function encryptDataWith(key, obj) { const { iv, ct } = await aesEnc(key, await gzip(enc.encode(JSON.stringify(obj))), 'hrv-data'); return { iv: b64.to(iv), ct: b64.to(ct) }; }
+async function encryptMediaWith(key, id, bytes) { const { iv, ct } = await aesEnc(key, bytes, 'hrv-media:' + id); const out = new Uint8Array(12 + ct.length); out.set(iv); out.set(ct, 12); return out; }
 async function encryptData(obj) { const { iv, ct } = await aesEnc(S.dek, await gzip(enc.encode(JSON.stringify(obj))), 'hrv-data'); return { iv: b64.to(iv), ct: b64.to(ct) }; }
 async function decryptData(d) { return JSON.parse(dec.decode(await gunzip(await aesDec(S.dek, b64.from(d.iv), b64.from(d.ct), 'hrv-data')))); }
 async function encryptMedia(id, bytes) { const { iv, ct } = await aesEnc(S.dek, bytes, 'hrv-media:' + id); const out = new Uint8Array(12 + ct.length); out.set(iv); out.set(ct, 12); return out; }
@@ -35,7 +47,7 @@ async function decryptMedia(id, file) { return aesDec(S.dek, file.subarray(0, 12
 
 // ───────────── state ─────────────
 const S = {
-  vault: null, vaultSha: null, dek: null, dekRaw: null, data: null, saved: null, me: null,
+  vault: null, vaultSha: null, dek: null, token: '', dekRaw: null, data: null, saved: null, me: null,
   dirty: false, pendingMedia: new Map(), mediaUrl: new Map(), editMode: false, editing: null, lastActive: Date.now(),
 };
 const IDLE_MS = 30 * 60 * 1000, SKEY = 'hrv-session', DKEY = 'hrv-draft';
@@ -115,7 +127,7 @@ function renderList(lines) {
 const plain = s => String(s || '').replace(/[`*|>#]/g, ' ').replace(/\s+/g, ' ');
 
 // ───────────── storage (GitHub Pages + API) ─────────────
-const gh = () => (S.data && S.data.settings && S.data.settings.github) || {};
+const gh = () => ({ ...((S.data && S.data.settings && S.data.settings.github) || {}), token: S.token });
 const ghReady = () => { const g = gh(); return !!(g.owner && g.repo && g.token); };
 function guessRepo() {
   const m = location.hostname.match(/^([^.]+)\.github\.io$/);
@@ -149,14 +161,24 @@ async function loadVaultPublic() {
 }
 async function fetchMediaBytes(id) {
   if (S.pendingMedia.has(id)) return S.pendingMedia.get(id);
-  let r = await fetch(`media/${id}.bin`, { cache: 'force-cache' });
+  let r = await fetch(`media/${id}.bin?v=${(S.vault && S.vault.kv) || 0}`, { cache: 'force-cache' });
   if (!r.ok && ghReady()) r = await ghApi(`/contents/media/${id}.bin?ref=${encodeURIComponent(gh().branch || 'main')}`, { raw: true });
   if (!r.ok) throw new Error('media ' + r.status);
   return new Uint8Array(await r.arrayBuffer());
 }
 async function mediaUrl(id) {
   if (S.mediaUrl.has(id)) return S.mediaUrl.get(id);
-  const p = (async () => { const raw = await decryptMedia(id, await fetchMediaBytes(id)); return URL.createObjectURL(new Blob([raw], { type: sniffType(raw) })); })();
+  const p = (async () => {
+    let raw;
+    try { raw = await decryptMedia(id, await fetchMediaBytes(id)); }
+    catch (e) { // right after a key rotation GitHub Pages can still serve the old file for a minute or two
+      if (!ghReady() || S.pendingMedia.has(id)) throw e;
+      const r = await ghApi(`/contents/media/${id}.bin?ref=${encodeURIComponent(gh().branch || 'main')}`, { raw: true });
+      if (!r.ok) throw e;
+      raw = await decryptMedia(id, new Uint8Array(await r.arrayBuffer()));
+    }
+    return URL.createObjectURL(new Blob([raw], { type: sniffType(raw) }));
+  })();
   S.mediaUrl.set(id, p); p.catch(() => S.mediaUrl.delete(id));
   return p;
 }
@@ -168,18 +190,33 @@ async function login(id, pw) {
   const u = S.vault.users.find(x => x.h === h);
   await new Promise(r => setTimeout(r, 250));
   if (!u) throw new Error('bad');
-  const kek = await deriveKek(pw, b64.from(u.salt), u.iter || ITER);
-  let raw;
-  try { raw = await aesDec(kek, b64.from(u.iv), b64.from(u.wk), 'hrv-user:' + h); } catch { throw new Error('bad'); }
-  await openWith(raw, h);
+  let un;
+  try { un = await unlockUser(u, pw); } catch { throw new Error('bad'); }
+  S.token = un.token;
+  await openWith(un.raw, h);
+  if (S.pendingRemote) { // the published copy is behind a key rotation: unlock the newest copy instead
+    const remote = S.pendingRemote; S.pendingRemote = null;
+    const u2 = remote.users.find(x => x.h === h); if (!u2) throw new Error('bad');
+    try { un = await unlockUser(u2, pw); } catch { throw new Error('bad'); }
+    S.vault = remote; S.token = un.token || S.token; await openWith(un.raw, h);
+  }
+  // migrate: a token kept in the shared (all-users) data moves into this admin's own password-locked slot
+  const shared = S.data.settings && S.data.settings.github && S.data.settings.github.token;
+  if (shared && S.me.role === 'admin') {
+    if (!S.token) S.token = shared;
+    S.vault.users = await Promise.all(S.vault.users.map(async x => x.h === h ? await wrapForUserKey(h, pw, un.raw, S.token) : x));
+    delete S.data.settings.github.token;
+    S.migrated = true;
+  }
 }
+function persistSession() { if (S.dekRaw && S.me) sessionStorage.setItem(SKEY, JSON.stringify({ k: b64.to(S.dekRaw), h: S.me.h, tok: S.token, g: (S.data.settings || {}).github, t: Date.now() })); }
 async function openWith(raw, h) {
   S.dekRaw = raw; S.dek = await importDek(raw);
   S.data = await decryptData(S.vault.data);
   S.saved = JSON.stringify(S.data);
   const meta = (S.data.users || []).find(x => x.h === h) || { h, id: '?', name: '사용자', role: 'viewer' };
   S.me = meta;
-  sessionStorage.setItem(SKEY, JSON.stringify({ k: b64.to(raw), h, t: Date.now() }));
+  persistSession();
   // freshness: GitHub Pages can lag a minute behind a save — prefer the API copy if connected
   if (ghReady()) {
     try {
@@ -187,7 +224,10 @@ async function openWith(raw, h) {
       if (f) {
         S.vaultSha = f.sha;
         const remote = JSON.parse(dec.decode(b64.from(f.content.replace(/\n/g, ''))));
-        if (remote.data.iv !== S.vault.data.iv) { S.vault = remote; S.data = await decryptData(remote.data); S.saved = JSON.stringify(S.data); S.me = (S.data.users || []).find(x => x.h === h) || S.me; }
+        if (remote.data.iv !== S.vault.data.iv) {
+          let fresh; try { fresh = await decryptData(remote.data); } catch { S.pendingRemote = remote; }
+          if (fresh) { S.vault = remote; S.data = fresh; S.saved = JSON.stringify(S.data); S.me = (S.data.users || []).find(x => x.h === h) || S.me; }
+        }
       }
     } catch (e) { console.warn(e); }
   }
@@ -199,7 +239,8 @@ function logout(reason) {
   location.reload();
   if (reason) console.info(reason);
 }
-['click', 'keydown', 'scroll', 'touchstart'].forEach(ev => addEventListener(ev, () => { S.lastActive = Date.now(); }, { passive: true, capture: true }));
+let lastPersist = 0;
+['click', 'keydown', 'scroll', 'touchstart'].forEach(ev => addEventListener(ev, () => { S.lastActive = Date.now(); if (S.lastActive - lastPersist > 30000) { lastPersist = S.lastActive; persistSession(); } }, { passive: true, capture: true }));
 setInterval(() => {
   if (S.me && Date.now() - S.lastActive > IDLE_MS) { if (S.dirty) saveDraft(); logout('idle'); }
 }, 30000);
@@ -239,6 +280,10 @@ async function saveAll() {
     const cur = await ghGetFile('vault.json');
     if (cur) {
       const remote = JSON.parse(dec.decode(b64.from(cur.content.replace(/\n/g, ''))));
+      if ((remote.kv || '') !== (S.vault.kv || '')) { // someone rotated the key: never write old-key data over it
+        await confirmModal('보안 키가 교체되었습니다', '다른 곳에서 보안 키가 교체되어 이 창의 내용은 저장할 수 없습니다. 다시 로그인해 주세요.', '다시 로그인');
+        S.dirty = false; logout('rotated'); return false;
+      }
       if (remote.data.iv !== S.vault.data.iv) {
         const ok = await confirmModal('다른 곳에서 먼저 저장된 내용이 있습니다', '그 사이 다른 사용자(또는 다른 기기)가 저장했습니다. 지금 저장하면 그 변경을 덮어씁니다. 덮어쓰시겠어요? (취소하면 새로고침 후 다시 편집하세요)', '덮어쓰기', true);
         if (!ok) return false;
@@ -347,6 +392,7 @@ function renderHome() {
   const mustChange = S.me.mustChange;
   $('#view').innerHTML = `<div class="wrap">
     ${mustChange ? `<div class="warn-banner">초기 비밀번호를 사용 중입니다. <a href="#/settings">설정에서 비밀번호를 변경</a>해 주세요.${isAdmin() && !ghReady() ? ' (변경 내용 저장을 위해 GitHub 연결을 먼저 해 주세요.)' : ''}</div>` : ''}
+    ${isAdmin() && !d.keyRotatedAt ? '<div class="warn-banner"><b>보안 조치 필요:</b> 저장소의 이전 기록 때문에 초기 비밀번호로 지금 내용이 열릴 수 있습니다. <a href="#/settings">설정 → 보안 키 교체</a>를 실행해 주세요.</div>' : ''}
     ${S.editMode ? `<div class="edit-banner">편집 모드 — ${ghReady() ? '섹션 편집 후 <b>저장</b>을 누르면 바로 반영되고, 순서 변경·삭제·체크리스트는 자동 저장됩니다.' : '아직 GitHub 연결 전이라 변경 내용이 이 기기에만 보관됩니다. 설정에서 연결해 주세요.'}</div>` : ''}
     <section class="hero"><div class="date">${today.toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })}</div>
       <h1>${esc(d.title || '인사총무 인수인계')}</h1><div class="md">${md(d.intro)}</div>
@@ -594,93 +640,197 @@ function renderHistory() {
 }
 
 // settings
-function pwPolicy(pw) { return pw.length >= 10 && /[A-Za-z]/.test(pw) && /\d/.test(pw); }
+const PW_RULE = '12자 이상, 영문과 숫자 포함, 회사명·아이디·흔한 단어 제외';
+function pwPolicy(pw, id) {
+  const low = pw.toLowerCase();
+  if (pw.length < 12 || !/[A-Za-z]/.test(pw) || !/\d/.test(pw)) return false;
+  if (/(aton|carmanager|car-manager|songnam|password|qwer|asdf|1234|1408|admin|hrhandover)/.test(low)) return false;
+  if (id && low.includes(id.toLowerCase())) return false;
+  if (/(.)\1\1\1/.test(pw)) return false;
+  return true;
+}
 function renderSettings() {
   const g = gh(), guess = guessRepo();
   const users = S.data.users || [];
+  const rotated = S.data.keyRotatedAt;
   $('#view').innerHTML = `<div class="wrap"><div class="page-head"><h1>설정 · 계정</h1></div>
+    ${isAdmin() && !rotated ? `<div class="warn-banner"><b>보안 키 교체가 필요합니다.</b> 저장소의 이전 기록에 초기 비밀번호로 열리는 파일이 남아 있어, 초기 비밀번호를 아는 사람은 지금 내용도 열 수 있습니다. 아래 <b>보안 키 교체</b>를 한 번 실행해 주세요.</div>` : ''}
     <section class="section"><h2>내 계정</h2>
       <p class="muted" style="margin:0 0 12px">${esc(S.me.name)} (${esc(S.me.id)}) · ${ROLE[S.me.role]}</p>
       <div class="form-grid"><label>현재 비밀번호<input type="password" id="pwOld" autocomplete="current-password"></label><span></span>
       <label>새 비밀번호<input type="password" id="pwNew" autocomplete="new-password"></label><label>새 비밀번호 확인<input type="password" id="pwNew2" autocomplete="new-password"></label></div>
-      <p class="fine">10자 이상, 영문과 숫자 포함. 비밀번호는 이 기기에서만 처리되고 서버로 전송되지 않습니다.</p>
+      <p class="fine">${PW_RULE}. 문장형(예: 단어 3~4개를 이어 붙인 것)이 기억하기 쉽고 안전합니다. 비밀번호는 이 기기에서만 처리되고 어디에도 전송되지 않습니다.</p>
       <button class="btn primary" id="pwChange">비밀번호 변경</button></section>
-    ${isAdmin() ? `
+    ${canEdit() ? `
     <section class="section"><h2>GitHub 연결 (저장)</h2>
-      <p style="margin-top:0">편집 내용을 저장하려면 이 저장소에만 쓰기 권한이 있는 토큰이 필요합니다. 토큰은 내용과 함께 <b>암호화되어</b> 저장되므로 로그인한 편집자만 사용할 수 있습니다.</p>
+      <p style="margin-top:0">편집 내용을 저장하려면 이 저장소에만 쓰기 권한이 있는 토큰이 필요합니다. 토큰은 <b>내 비밀번호로만 열리게</b> 따로 암호화되어, 다른 사용자는 볼 수 없습니다. 상태: ${S.token ? '<b>✅ 내 토큰 등록됨</b>' : '<b>토큰 없음</b> (저장 불가)'}</p>
       <ol class="steps"><li>GitHub → Settings → Developer settings → <b>Fine-grained personal access tokens</b> → Generate new token</li>
         <li>Repository access: <b>Only select repositories</b> → 이 저장소 하나만 선택</li>
         <li>Permissions → Repository permissions → <b>Contents: Read and write</b> (그 외는 모두 No access)</li>
-        <li>만료일은 1년 이내 권장 → 생성된 토큰을 아래에 붙여넣기</li></ol>
-      <div class="form-grid"><label>소유자(owner)<input id="gOwner" value="${esc(g.owner || guess.owner || '')}"></label><label>저장소(repo)<input id="gRepo" value="${esc(g.repo || guess.repo || '')}"></label>
-      <label>브랜치<input id="gBranch" value="${esc(g.branch || 'main')}"></label><label>토큰<input id="gToken" type="password" value="${esc(g.token || '')}" autocomplete="off" placeholder="github_pat_…"></label></div>
-      <p><button class="btn" id="gTest">연결 테스트</button> <button class="btn primary" id="gSave">적용 후 저장</button> <span id="gMsg" class="fine"></span></p></section>
+        <li>만료일은 짧게(90일 권장) → 생성된 토큰을 아래에 붙여넣기</li></ol>
+      <div class="form-grid"><label>소유자(owner)<input id="gOwner" value="${esc(g.owner || guess.owner || '')}" ${isAdmin() ? '' : 'disabled'}></label><label>저장소(repo)<input id="gRepo" value="${esc(g.repo || guess.repo || '')}" ${isAdmin() ? '' : 'disabled'}></label>
+      <label>브랜치<input id="gBranch" value="${esc(g.branch || 'main')}" ${isAdmin() ? '' : 'disabled'}></label><label>새 토큰<input id="gToken" type="password" autocomplete="off" placeholder="${S.token ? '바꿀 때만 입력' : 'github_pat_…'}"></label>
+      <label>현재 비밀번호 (토큰 암호화용)<input id="gPw" type="password" autocomplete="current-password"></label></div>
+      <p><button class="btn" id="gTest">연결 테스트</button> <button class="btn primary" id="gSave">적용 후 저장</button> <span id="gMsg" class="fine"></span></p></section>` : ''}
+    ${isAdmin() ? `
     <section class="section"><h2>사용자 관리</h2>
       <table class="users"><thead><tr><th>아이디</th><th>이름</th><th>권한</th><th></th></tr></thead><tbody>
       ${users.map(u => `<tr><td>${esc(u.id)}</td><td>${esc(u.name)}</td><td>${ROLE[u.role]}</td><td style="text-align:right">${u.h !== S.me.h ? `<button class="btn small" data-reset="${esc(u.h)}">비밀번호 재설정</button> <button class="btn small danger" data-deluser="${esc(u.h)}">삭제</button>` : '<span class="fine">나</span>'}</td></tr>`).join('')}
       </tbody></table>
       <p><button class="btn" id="addUser">+ 사용자 추가</button></p>
-      <p class="fine">편집자는 내용 수정, 열람자는 보기만 가능합니다. 사용자를 삭제하면 그 아이디로는 더 이상 로그인할 수 없습니다. 퇴사 등으로 접근을 완전히 막아야 한다면, 그 사람이 알던 공용 계정 비밀번호도 함께 바꿔 주세요.</p></section>` : ''}
+      <p class="fine">편집자는 내용 수정, 열람자는 보기만 가능합니다. 편집자가 저장하려면 본인 GitHub 토큰이 필요합니다. <b>사용자를 삭제한 뒤에는 보안 키 교체를 실행</b>해야 그 사람이 예전에 받은 키로 새 내용을 열 수 없습니다. 그 사람이 알던 공용 계정 비밀번호도 바꿔 주세요.</p></section>
+    <section class="section"><h2>보안 키 교체 · 기록 정리</h2>
+      <p style="margin-top:0">모든 내용과 이미지를 <b>새 암호화 키</b>로 다시 잠그고, 저장소의 <b>이전 기록(커밋)을 모두 지워</b> 현재 상태 하나만 남깁니다. 예전 비밀번호·예전 키로는 새 내용을 열 수 없게 됩니다.</p>
+      <ul class="steps" style="list-style:disc"><li>실행 시점: 처음 한 번 꼭, 그리고 사용자를 삭제했거나 비밀번호 유출이 의심될 때</li>
+        <li>나 외의 사용자는 새 임시 비밀번호가 발급됩니다 (화면에 표시)</li>
+        <li>끝난 뒤 <b>기존 GitHub 토큰은 폐기</b>하고 새로 만들어 등록하세요</li></ul>
+      <p class="fine">마지막 교체: ${rotated ? esc(fmtDate(rotated)) : '없음'}</p>
+      <p><button class="btn danger" id="rotate" ${S.token ? '' : 'disabled'}>보안 키 교체 실행</button>${S.token ? '' : ' <span class="fine">GitHub 토큰 등록 후 실행할 수 있습니다</span>'}</p></section>` : ''}
     <section class="section info"><h2>보안 안내</h2><div class="md">${md(`- 저장소에는 **암호화된 파일만** 올라가며, 본문·계정 정보·이미지 모두 로그인 비밀번호 없이는 읽을 수 없습니다 (AES-256-GCM, PBKDF2 60만 회).
+- 다만 저장소가 공개라 **암호 파일 자체는 누구나 내려받을 수 있습니다.** 안전성은 비밀번호의 길이와 예측 불가능성에 달려 있습니다.
 - 로그인 상태는 이 브라우저 탭에만 유지되고, **30분간 활동이 없으면 자동 로그아웃**됩니다.
 - 비밀번호를 잊으면 관리자가 재설정해야 합니다. 관리자 비밀번호를 잊으면 복구할 수 없으니 안전한 곳에 보관하세요.
-- 공용 PC에서는 사용 후 꼭 로그아웃하세요.`)}</div></section></div>`;
+- 공용 PC에서는 사용 후 꼭 로그아웃하고, 복사한 비밀번호가 클립보드에 남지 않게 다른 글자를 한 번 복사해 두세요.`)}</div></section></div>`;
 
   $('#pwChange').onclick = async () => {
     const o = $('#pwOld').value, n = $('#pwNew').value, n2 = $('#pwNew2').value;
     if (n !== n2) return toast('새 비밀번호가 서로 다릅니다', true);
-    if (!pwPolicy(n)) return toast('10자 이상, 영문과 숫자를 포함하세요', true);
-    if (!ghReady()) return toast('먼저 아래 GitHub 연결을 저장한 뒤 비밀번호를 변경하세요', true);
+    if (!pwPolicy(n, S.me.id)) return toast(PW_RULE, true);
+    if (!ghReady()) return toast('먼저 GitHub 토큰을 등록한 뒤 비밀번호를 변경하세요', true);
     if (S.dirty && !await confirmModal('저장하지 않은 변경이 있습니다', '비밀번호를 바꾸면 지금까지 편집한 내용도 함께 저장됩니다. 계속할까요?', '계속')) return;
     const u = S.vault.users.find(x => x.h === S.me.h);
-    try { const kek = await deriveKek(o, b64.from(u.salt), u.iter || ITER); await aesDec(kek, b64.from(u.iv), b64.from(u.wk), 'hrv-user:' + u.h); }
-    catch { return toast('현재 비밀번호가 틀립니다', true); }
-    const prevUsers = S.vault.users, w = await wrapForUser(S.me.h, n, S.dekRaw);
+    try { await unlockUser(u, o); } catch { return toast('현재 비밀번호가 틀립니다', true); }
+    const prevUsers = S.vault.users, w = await wrapForUserKey(S.me.h, n, S.dekRaw, S.token);
     S.vault.users = S.vault.users.map(x => x.h === S.me.h ? w : x);
     const meta = S.data.users.find(x => x.h === S.me.h), hadFlag = meta && meta.mustChange; if (meta) delete meta.mustChange;
     const ok = await saveAll();
-    if (ok) { ['#pwOld', '#pwNew', '#pwNew2'].forEach(s => $(s).value = ''); S.me = meta || S.me; await confirmModal('비밀번호를 변경했습니다', '다음 로그인부터 새 비밀번호를 사용하세요. 다른 기기에는 1~2분 뒤 반영됩니다.', '확인'); }
+    if (ok) { ['#pwOld', '#pwNew', '#pwNew2'].forEach(s => $(s).value = ''); S.me = meta || S.me; await confirmModal('비밀번호를 변경했습니다', '다음 로그인부터 새 비밀번호를 사용하세요. 다른 기기에는 1~2분 뒤 반영됩니다.', '확인'); renderSettings(); }
     else { S.vault.users = prevUsers; if (hadFlag) meta.mustChange = true; markDirty(); toast('비밀번호 변경을 저장하지 못해 이전 비밀번호를 유지합니다', true); }
   };
-  if (!isAdmin()) return;
-  const readG = () => ({ owner: $('#gOwner').value.trim(), repo: $('#gRepo').value.trim(), branch: $('#gBranch').value.trim() || 'main', token: $('#gToken').value.trim() });
+  if (!canEdit()) return;
+  const readG = () => isAdmin() ? { owner: $('#gOwner').value.trim(), repo: $('#gRepo').value.trim(), branch: $('#gBranch').value.trim() || 'main' } : { owner: g.owner, repo: g.repo, branch: g.branch };
+  const withTemp = async (settings, token, fn) => { const ps = S.data.settings.github, pt = S.token; S.data.settings.github = settings; S.token = token; try { return await fn(); } finally { S.data.settings.github = ps; S.token = pt; } };
   $('#gTest').onclick = async () => {
-    const prev = S.data.settings.github; S.data.settings.github = readG();
-    try { const r = await ghApi(''); const j = await r.json(); $('#gMsg').textContent = r.ok ? (j.permissions && j.permissions.push ? '✅ 연결됨 (쓰기 가능)' : '⚠️ 읽기만 가능 — Contents 쓰기 권한 확인') : `❌ ${r.status} ${j.message || ''}`; }
-    catch (e) { $('#gMsg').textContent = '❌ ' + e.message; }
-    finally { S.data.settings.github = prev; }
+    const tok = $('#gToken').value.trim() || S.token;
+    if (!tok) return ($('#gMsg').textContent = '토큰을 입력하세요');
+    await withTemp(readG(), tok, async () => {
+      try { const r = await ghApi(''); const j = await r.json(); $('#gMsg').textContent = r.ok ? (j.permissions && j.permissions.push ? '✅ 연결됨 (쓰기 가능)' : '⚠️ 읽기만 가능 — Contents 쓰기 권한 확인') : `❌ ${r.status} ${j.message || ''}`; }
+      catch (e) { $('#gMsg').textContent = '❌ ' + e.message; }
+    });
   };
-  $('#gSave').onclick = async () => { S.data.settings.github = readG(); markDirty('GitHub 연결 설정 변경'); await saveAll(); };
+  $('#gSave').onclick = async () => {
+    const tok = $('#gToken').value.trim(), pw = $('#gPw').value;
+    const u = S.vault.users.find(x => x.h === S.me.h);
+    if (tok) {
+      try { await unlockUser(u, pw); } catch { return toast('현재 비밀번호가 틀립니다 (토큰을 내 비밀번호로 잠그는 데 필요)', true); }
+      const w = await wrapForUserKey(S.me.h, pw, S.dekRaw, tok);
+      S.vault.users = S.vault.users.map(x => x.h === S.me.h ? w : x); S.token = tok; persistSession();
+    }
+    if (isAdmin()) S.data.settings.github = readG();
+    if (S.data.settings.github.token) delete S.data.settings.github.token;
+    if (!ghReady()) return toast('토큰을 입력하세요', true);
+    markDirty('GitHub 연결 설정 변경');
+    if (await saveAll()) renderSettings();
+  };
+  if (!isAdmin()) return;
+  $('#rotate').onclick = rotateKeys;
   $('#addUser').onclick = () => modal(`<h2>사용자 추가</h2>
     <label>아이디<input id="nuId" autocapitalize="off" spellcheck="false"></label><label>이름<input id="nuName"></label>
     <label>권한<select id="nuRole"><option value="viewer">열람자</option><option value="editor" selected>편집자</option><option value="admin">관리자</option></select></label>
-    <label>임시 비밀번호<input id="nuPw" type="text" value="${esc(genPw())}"></label><p class="fine">임시 비밀번호를 본인에게 따로 전달하고, 첫 로그인 후 변경하도록 안내하세요.</p>
+    <label>임시 비밀번호<input id="nuPw" type="text" value="${esc(genPw())}"></label><p class="fine">임시 비밀번호는 메신저 기록에 남지 않게 직접 전달하고, 첫 로그인 후 변경하도록 안내하세요.</p>
     <div class="actions"><button class="btn" data-x>취소</button><button class="btn primary" data-ok>추가 후 저장</button></div>`, (box, close) => {
     box.querySelector('[data-x]').onclick = close;
     box.querySelector('[data-ok]').onclick = async () => {
       const id = $('#nuId', box).value.trim(), name = $('#nuName', box).value.trim() || id, role = $('#nuRole', box).value, pw = $('#nuPw', box).value;
       if (!/^[a-zA-Z0-9._-]{3,}$/.test(id)) return toast('아이디는 영문/숫자 3자 이상', true);
-      if (!pwPolicy(pw)) return toast('비밀번호: 10자 이상, 영문+숫자', true);
+      if (!pwPolicy(pw, id)) return toast(PW_RULE, true);
       const h = await userHash(id); if (S.vault.users.some(x => x.h === h)) return toast('이미 있는 아이디입니다', true);
-      S.vault.users.push(await wrapForUser(h, pw, S.dekRaw));
+      S.vault.users.push(await wrapForUserKey(h, pw, S.dekRaw));
       S.data.users.push({ h, id, name, role, mustChange: true });
       close(); await saveVaultOnly(`사용자 추가: ${name} (${ROLE[role]})`); renderSettings();
     };
   });
   $$('[data-deluser]').forEach(b => b.onclick = async () => {
     const u = S.data.users.find(x => x.h === b.dataset.deluser);
-    if (!await confirmModal('사용자 삭제', `${u.name}(${u.id}) 계정을 삭제할까요?`, '삭제', true)) return;
+    if (!await confirmModal('사용자 삭제', `${u.name}(${u.id}) 계정을 삭제할까요? 삭제 후에는 '보안 키 교체'를 실행해 주세요.`, '삭제', true)) return;
     S.vault.users = S.vault.users.filter(x => x.h !== u.h); S.data.users = S.data.users.filter(x => x.h !== u.h);
     await saveVaultOnly(`사용자 삭제: ${u.name}`); renderSettings();
   });
   $$('[data-reset]').forEach(b => b.onclick = () => {
     const u = S.data.users.find(x => x.h === b.dataset.reset);
     promptModal(`${u.name} 비밀번호 재설정`, '새 임시 비밀번호', genPw(), async pw => {
-      if (!pwPolicy(pw)) return toast('비밀번호: 10자 이상, 영문+숫자', true);
-      const w = await wrapForUser(u.h, pw, S.dekRaw); S.vault.users = S.vault.users.map(x => x.h === u.h ? w : x); u.mustChange = true;
+      if (!pwPolicy(pw, u.id)) return toast(PW_RULE, true);
+      const w = await wrapForUserKey(u.h, pw, S.dekRaw); S.vault.users = S.vault.users.map(x => x.h === u.h ? w : x); u.mustChange = true;
       await saveVaultOnly(`비밀번호 재설정: ${u.name}`);
     });
   });
+}
+
+// new data key + re-encrypt everything + replace the branch with a single history-free commit
+async function rotateKeys() {
+  const others = S.data.users.filter(u => u.h !== S.me.h);
+  const pw = await new Promise(res => modal(`<h2>보안 키 교체</h2>
+    <p>모든 내용과 이미지를 새 키로 다시 암호화하고, 저장소 기록을 현재 상태 하나로 정리합니다. 1~2분 걸리며, 끝날 때까지 창을 닫지 마세요.</p>
+    ${others.length ? `<p><b>다른 사용자 ${others.length}명</b>(${others.map(u => esc(u.name)).join(', ')})은 새 임시 비밀번호로 바뀝니다.</p>` : ''}
+    <label>내 현재 비밀번호<input id="rPw" type="password" autocomplete="current-password"></label>
+    <div class="actions"><button class="btn" data-x>취소</button><button class="btn danger" data-ok>교체 실행</button></div>`, (box, close) => {
+    box.querySelector('[data-x]').onclick = () => { close(); res(null); };
+    box.querySelector('[data-ok]').onclick = () => { const v = $('#rPw', box).value; close(); res(v); };
+  }));
+  if (!pw) return;
+  const me = S.vault.users.find(x => x.h === S.me.h);
+  try { await unlockUser(me, pw); } catch { return toast('현재 비밀번호가 틀립니다', true); }
+  const btn = $('#rotate'); btn.disabled = true;
+  const status = t => { btn.textContent = t; };
+  try {
+    const newRaw = rand(32), newKey = await importDek(newRaw);
+    const ids = [...new Set(S.data.sheets.flatMap(s => s.sections.flatMap(x => x.images || [])))];
+    const files = [];
+    for (let i = 0; i < ids.length; i++) {
+      status(`이미지 다시 잠그는 중 ${i + 1}/${ids.length}`);
+      const plainImg = await decryptMedia(ids[i], await fetchMediaBytes(ids[i]));
+      files.push({ path: `media/${ids[i]}.bin`, bytes: await encryptMediaWith(newKey, ids[i], plainImg) });
+    }
+    const data = JSON.parse(JSON.stringify(S.data));
+    if (data.settings.github) delete data.settings.github.token;
+    data.keyRotatedAt = nowIso();
+    const temp = [];
+    const users = [await wrapForUserKey(S.me.h, pw, newRaw, S.token)];
+    for (const u of others) { const t = genPw(); temp.push({ name: u.name, id: u.id, pw: t }); users.push(await wrapForUserKey(u.h, t, newRaw)); const m = data.users.find(x => x.h === u.h); m.mustChange = true; }
+    data.history.unshift({ at: nowIso(), user: S.me.name, action: '보안 키 교체 및 저장소 기록 정리' });
+    const vault = { format: 'hrvault-1', kv: [...rand(6)].map(b => b.toString(16).padStart(2, '0')).join(''), users, data: await encryptDataWith(newKey, data), updatedAt: nowIso() };
+    files.push({ path: 'vault.json', bytes: enc.encode(JSON.stringify(vault)) });
+
+    status('저장소 정리 중…');
+    const branch = gh().branch || 'main';
+    const j = async (path, opts) => { const r = await ghApi(path, opts ? { ...opts, body: JSON.stringify(opts.body), headers: { 'Content-Type': 'application/json' } } : undefined); if (!r.ok) { const e = new Error(`GitHub ${r.status} ${path.split('/')[2] || ''}`); e.status = r.status; throw e; } return r.json(); };
+    const ref = await j(`/git/ref/heads/${branch}`);
+    const head = await j(`/git/commits/${ref.object.sha}`);
+    const tree = await j(`/git/trees/${head.tree.sha}?recursive=1`);
+    const keep = tree.tree.filter(t => t.type === 'blob' && t.path !== 'vault.json' && !t.path.startsWith('media/')).map(t => ({ path: t.path, mode: t.mode, type: 'blob', sha: t.sha }));
+    for (let i = 0; i < files.length; i++) {
+      status(`업로드 중 ${i + 1}/${files.length}`);
+      const bl = await j('/git/blobs', { method: 'POST', body: { content: b64.to(files[i].bytes), encoding: 'base64' } });
+      keep.push({ path: files[i].path, mode: '100644', type: 'blob', sha: bl.sha });
+    }
+    const nt = await j('/git/trees', { method: 'POST', body: { tree: keep } });
+    const nc = await j('/git/commits', { method: 'POST', body: { message: '인사총무 인수인계 (보안 키 교체 · 기록 정리)', tree: nt.sha, parents: [] } });
+    await j(`/git/refs/heads/${branch}`, { method: 'PATCH', body: { sha: nc.sha, force: true } });
+
+    // switch this session to the new key
+    S.dekRaw = newRaw; S.dek = newKey; S.vault = vault; S.data = data; S.saved = JSON.stringify(data); S.pendingMedia.clear();
+    localStorage.removeItem(DKEY); persistSession(); markDirty();
+    await new Promise(res => modal(`<h2>보안 키 교체 완료</h2>
+      <p>새 키로 모두 다시 잠그고, 저장소 기록을 현재 상태 하나로 정리했습니다.</p>
+      <p><b>이제 꼭 해 주세요:</b> GitHub → Settings → Developer settings → Fine-grained tokens에서 <b>기존 토큰을 삭제(Revoke)</b>하고, 새 토큰을 만들어 이 설정 화면에 다시 등록하세요. 기존 토큰은 예전 기록에서 읽혔을 수 있습니다.</p>
+      ${temp.length ? `<p>다른 사용자의 새 임시 비밀번호 (이 창을 닫으면 다시 볼 수 없습니다):</p><div class="secrets">${temp.map(t => `<div class="secret"><div class="svc">${esc(t.name)}<small>${esc(t.id)}</small></div><div class="field"><code>${esc(t.pw)}</code></div><div></div></div>`).join('')}</div>` : ''}
+      <div class="actions"><button class="btn primary" data-ok>확인</button></div>`, (box, close) => { box.querySelector('[data-ok]').onclick = () => { close(); res(); }; }));
+    renderSettings();
+  } catch (e) {
+    console.error(e);
+    toast('키 교체 실패: ' + e.message + ' — 저장소는 바뀌지 않았습니다', true);
+    btn.disabled = false; btn.textContent = '보안 키 교체 실행';
+  }
 }
 function genPw() { const a = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789'; const r = rand(14); return [...r].map(x => a[x % a.length]).join('').replace(/^(.{4})(.{5})(.{5})$/, '$1-$2-$3') + '7'; }
 
@@ -688,6 +838,7 @@ function genPw() { const a = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ2345
 async function showApp() {
   $('#login').hidden = true; $('#app').hidden = false;
   renderUser(); route();
+  if (S.migrated) { S.migrated = false; if (ghReady()) markDirty('GitHub 토큰을 공용 데이터에서 관리자 개인 보관으로 이동'); }
   // offer draft restore
   try {
     const raw = localStorage.getItem(DKEY);
@@ -708,9 +859,18 @@ async function boot() {
   }
   try { S.vault = await loadVaultPublic(); } catch (e) { document.body.innerHTML = `<p style="padding:40px">${esc(e.message)}</p>`; return; }
   const sess = JSON.parse(sessionStorage.getItem(SKEY) || 'null');
-  if (sess && Date.now() - sess.t < IDLE_MS * 16) {
-    try { await openWith(b64.from(sess.k), sess.h); return showApp(); } catch { sessionStorage.removeItem(SKEY); }
-  }
+  if (sess && Date.now() - sess.t < IDLE_MS) {
+    try { S.token = sess.tok || ''; await openWith(b64.from(sess.k), sess.h); return showApp(); }
+    catch { // published copy may still be behind a key rotation: try the newest copy from GitHub
+      try {
+        if (!sess.tok || !sess.g) throw 0;
+        S.data = { settings: { github: sess.g } };
+        const f = await ghGetFile('vault.json'); if (!f) throw 0;
+        S.vault = JSON.parse(dec.decode(b64.from(f.content.replace(/\n/g, ''))));
+        await openWith(b64.from(sess.k), sess.h); return showApp();
+      } catch { sessionStorage.removeItem(SKEY); try { S.vault = await loadVaultPublic(); } catch {} S.data = null; }
+    }
+  } else sessionStorage.removeItem(SKEY);
   $('#login').hidden = false; $('#loginId').focus();
 }
 let fails = 0;
