@@ -255,3 +255,14 @@ mark{background:#fde68a;border-radius:2px;padding:0 1px}
   .topbar,.sidebar,.savebar,.sec-tools,.toc{display:none!important}
   .app{display:block;height:auto}.view{overflow:visible;padding:0}
 }
+.section.calc{border-color:#cfe0dc;background:#f7fbfa}
+.section.calc textarea{font-family:var(--mono);font-size:13.5px;resize:vertical}
+.calc-opts{display:flex;gap:12px;margin:10px 0 4px;flex-wrap:wrap}
+.calc-opts label{flex-direction:row;align-items:center;gap:8px;font-weight:600}
+.calc-opts select{width:auto;padding:5px 8px}
+.calc-big{font-size:17px;margin:12px 0 4px}
+.calc-big b{font-size:22px;color:var(--accent)}
+.section.calc td.plus{color:var(--accent-2);font-weight:600}
+.section.calc td.minus{color:var(--danger);font-weight:600}
+.section.calc tfoot th{background:#f7f4ec}
+.calc-warn{color:var(--danger);font-weight:600;font-size:14px}

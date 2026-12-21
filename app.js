@@ -493,10 +493,12 @@ function renderSheet(id, anchor) {
       ${s.summary ? `<p class="summary">${esc(s.summary)}</p>` : ''}
       <div class="chips"><span class="chip ${s.group === '총무' ? 'ga' : ''}">${esc(s.group)}</span>${s.cycle ? `<span class="chip cycle">🗓 ${esc(s.cycle)}</span>` : ''}</div></div>
     ${s.sections.length > 2 ? `<nav class="toc">${s.sections.map(x => `<a href="#/s/${esc(s.id)}/${esc(x.id)}" class="${x.kind === 'memo' ? 'memo' : ''}">${esc(x.title)}</a>`).join('')}</nav>` : ''}
+    ${s.id === 'attendance' ? attendanceCalcHtml() : ''}
     <div id="secs">${secs}</div>
     ${S.editMode ? `<div class="add-sec"><button class="btn" data-add="step">+ 절차 섹션</button><button class="btn" data-add="info">+ 참고 섹션</button><button class="btn" data-add="memo">+ 메모 섹션</button></div>` : ''}
   </div>`;
   wireCommon($('#view'));
+  if (s.id === 'attendance') wireAttendanceCalc();
   if (anchor) { const el = document.getElementById('sec-' + anchor); el && el.scrollIntoView({ block: 'start' }); }
   $$('#view .toc a').forEach(a => a.onclick = e => { e.preventDefault(); const el = document.getElementById('sec-' + a.getAttribute('href').split('/').pop()); el && el.scrollIntoView({ behavior: 'smooth', block: 'start' }); });
   if (!S.editMode) return;
@@ -613,6 +615,56 @@ async function shrinkImage(file) {
   let blob = await new Promise(r => c.toBlob(r, 'image/webp', 0.8));
   if (!blob || blob.type !== 'image/webp') blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.85));
   return new Uint8Array(await blob.arrayBuffer());
+}
+
+// ───────────── 근무시간 계산기 (근태 페이지) ─────────────
+function attendanceCalcHtml() {
+  return `<section class="section calc" id="sec-calc"><h2>근무시간 계산기</h2>
+    <p class="fine" style="margin:0 0 10px">세콤 기록을 그대로 붙여넣으세요. 한 줄에 출근·퇴근 시각이 하나씩 있으면 됩니다. 여러 날을 한 번에 넣어도 됩니다. 입력값은 저장되지 않습니다.</p>
+    <textarea id="calcIn" rows="3" spellcheck="false" placeholder="출근시간 : 2026-12-08 08:13:00    퇴근시간 : 2026-12-08 18:05:00"></textarea>
+    <div class="calc-opts"><label>휴게시간<select id="calcBreak"><option value="0">없음</option><option value="30">30분</option><option value="60" selected>1시간</option><option value="90">1시간 30분</option></select></label>
+      <label>기준 근무<select id="calcStd"><option value="480" selected>8시간</option><option value="240">4시간(반차)</option></select></label></div>
+    <div id="calcOut"></div></section>`;
+}
+const hm = m => { const neg = m < 0; m = Math.abs(Math.round(m)); const h = Math.floor(m / 60), mm = m % 60; const t = h ? `${h}시간${mm ? ' ' + mm + '분' : ''}` : `${mm}분`; return (neg ? '-' : '') + t; };
+function parseShifts(text) {
+  const re = /(\d{4})[-.\/](\d{1,2})[-.\/](\d{1,2})[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?/g;
+  const out = [];
+  for (const line of text.split(/\n/)) {
+    const ts = [...line.matchAll(re)].map(m => new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)));
+    if (ts.length >= 2) out.push({ in: ts[0], out: ts[ts.length - 1] });
+  }
+  if (!out.length) { // 줄 구분 없이 붙여넣은 경우: 시각을 두 개씩 묶음
+    const ts = [...text.matchAll(re)].map(m => new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)));
+    for (let i = 0; i + 1 < ts.length; i += 2) out.push({ in: ts[i], out: ts[i + 1] });
+  }
+  return out;
+}
+function nightMinutes(a, b) { // 22:00~06:00 사이 근무(분)
+  let n = 0;
+  for (let t = new Date(a); t < b; t = new Date(t.getTime() + 60000)) { const h = t.getHours(); if (h >= 22 || h < 6) n++; }
+  return n;
+}
+function wireAttendanceCalc() {
+  const run = () => {
+    const rows = parseShifts($('#calcIn').value), brk = +$('#calcBreak').value, std = +$('#calcStd').value;
+    const out = $('#calcOut');
+    if (!rows.length) { out.innerHTML = $('#calcIn').value.trim() ? '<p class="fine">날짜와 시각(예: 2026-12-08 08:13:00)을 두 개 찾지 못했습니다.</p>' : ''; return; }
+    const fmt = d => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    const days = ['일', '월', '화', '수', '목', '금', '토'];
+    let totStay = 0, totWork = 0;
+    const body = rows.map(r => {
+      if (r.out <= r.in) return `<tr><td colspan="7">퇴근 시각이 출근보다 빠릅니다: ${esc(r.in.toLocaleString('ko-KR'))}</td></tr>`;
+      const stay = (r.out - r.in) / 60000, work = Math.max(0, stay - brk), diff = work - std, night = nightMinutes(r.in, r.out);
+      totStay += stay; totWork += work;
+      return `<tr><td>${r.in.getMonth() + 1}/${r.in.getDate()}(${days[r.in.getDay()]})</td><td>${fmt(r.in)}</td><td>${fmt(r.out)}${r.out.getDate() !== r.in.getDate() ? ' <small>(다음날)</small>' : ''}</td><td>${hm(stay)}</td><td><b>${hm(work)}</b></td><td class="${diff > 0 ? 'plus' : diff < 0 ? 'minus' : ''}">${diff === 0 ? '±0' : (diff > 0 ? '+' : '') + hm(diff)}</td><td>${night ? hm(night) : '-'}</td></tr>`;
+    }).join('');
+    const weekWarn = totWork > 52 * 60 ? `<p class="calc-warn">합계 근무시간이 주 52시간(${hm(52 * 60)})을 넘습니다. 연장근로 신청서 대상인지 확인하세요.</p>` : '';
+    out.innerHTML = `${rows.length === 1 && rows[0].out > rows[0].in ? `<p class="calc-big">총 근무시간 <b>${hm(totWork)}</b> <span class="fine">(체류 ${hm(totStay)} − 휴게 ${hm(brk)})</span></p>` : ''}
+      <div class="tbl md"><table><thead><tr><th>날짜</th><th>출근</th><th>퇴근</th><th>체류</th><th>근무</th><th>기준 대비</th><th>야간(22시~)</th></tr></thead><tbody>${body}</tbody>
+      ${rows.length > 1 ? `<tfoot><tr><th colspan="3">합계 ${rows.length}일</th><th>${hm(totStay)}</th><th>${hm(totWork)}</th><th></th><th></th></tr></tfoot>` : ''}</table></div>${weekWarn}`;
+  };
+  ['input', 'change'].forEach(ev => { $('#calcIn').addEventListener(ev, run); $('#calcBreak').addEventListener(ev, run); $('#calcStd').addEventListener(ev, run); });
 }
 
 // search
