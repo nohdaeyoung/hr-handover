@@ -102,6 +102,7 @@ const isAdmin = () => S.me && S.me.role === 'admin';
 const nowIso = () => new Date().toISOString();
 const fmtDate = iso => { const d = new Date(iso); return isNaN(d) ? iso : d.toLocaleString('ko-KR', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }); };
 const ROLE = { admin: '관리자', editor: '편집자', practitioner: '실무자', viewer: '열람자' };
+const canOpenSettings = () => S.me && (S.me.role === 'admin' || S.me.role === 'editor'); // 열람자·실무자는 설정 화면 없음
 const canSeeHistory = () => S.me && (S.me.role === 'admin' || S.me.role === 'editor');
 const isLegacy = () => !S.keySet || S.keySet.legacy;
 
@@ -399,6 +400,7 @@ function renderUser() {
   $('#userBtn').textContent = `${S.me.name || S.me.id} · ${ROLE[S.me.role] || ''}`;
   $('#editToggleWrap').hidden = !canEdit();
   $('#historyLink').hidden = !canSeeHistory();
+  $('#settingsLink').hidden = !canOpenSettings();
   $('#editToggle').checked = S.editMode;
 }
 
@@ -413,7 +415,7 @@ function route() {
   if ((m = hash.match(/^\/s\/([^/?#]+)(?:\/(.+))?/))) renderSheet(decodeURIComponent(m[1]), m[2]);
   else if (hash.startsWith('/search')) renderSearch(decodeURIComponent((hash.split('q=')[1] || '')));
   else if (hash === '/history') canSeeHistory() ? renderHistory() : ($('#view').innerHTML = '<div class="wrap"><div class="page-head"><h1>접근 권한이 없습니다</h1><p class="summary">변경 이력은 관리자·편집자만 볼 수 있습니다. <a href="#/">홈으로</a></p></div></div>');
-  else if (hash === '/settings') renderSettings();
+  else if (hash === '/settings') canOpenSettings() ? renderSettings() : ($('#view').innerHTML = '<div class="wrap"><div class="page-head"><h1>접근 권한이 없습니다</h1><p class="summary">설정은 관리자·편집자만 열 수 있습니다. 비밀번호 변경은 관리자에게 요청해 주세요. <a href="#/">홈으로</a></p></div></div>');
   else renderHome();
   if (!m || !m[2]) v.scrollTop = 0;
   v.focus({ preventScroll: true });
@@ -444,7 +446,7 @@ function renderHome() {
   const tile = s => `<a class="tile ${s.group === '총무' ? 'ga' : ''}" href="#/s/${esc(s.id)}"><b>${esc(s.title)}</b><small>${esc(s.cycle || '')}</small></a>`;
   const mustChange = S.me.mustChange;
   $('#view').innerHTML = `<div class="wrap">
-    ${mustChange ? `<div class="warn-banner">초기 비밀번호를 사용 중입니다. <a href="#/settings">설정에서 비밀번호를 변경</a>해 주세요.${isAdmin() && !ghReady() ? ' (변경 내용 저장을 위해 GitHub 연결을 먼저 해 주세요.)' : ''}</div>` : ''}
+    ${mustChange && isAdmin() ? `<div class="warn-banner">초기 비밀번호를 사용 중입니다. <a href="#/settings">설정에서 비밀번호를 변경</a>해 주세요.${isAdmin() && !ghReady() ? ' (변경 내용 저장을 위해 GitHub 연결을 먼저 해 주세요.)' : ''}</div>` : ''}
     ${isAdmin() && !d.keyRotatedAt ? '<div class="warn-banner"><b>보안 조치 필요:</b> 저장소의 이전 기록 때문에 초기 비밀번호로 지금 내용이 열릴 수 있습니다. <a href="#/settings">설정 → 보안 키 교체</a>를 실행해 주세요.</div>' : ''}
     ${S.editMode ? `<div class="edit-banner">편집 모드 — ${ghReady() ? '섹션 편집 후 <b>저장</b>을 누르면 바로 반영되고, 순서 변경·삭제·체크리스트는 자동 저장됩니다.' : '아직 GitHub 연결 전이라 변경 내용이 이 기기에만 보관됩니다. 설정에서 연결해 주세요.'}</div>` : ''}
     <section class="hero"><div class="date">${today.toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })}</div>
@@ -836,12 +838,13 @@ function renderSettings() {
   const rotated = S.data.keyRotatedAt;
   $('#view').innerHTML = `<div class="wrap"><div class="page-head"><h1>설정 · 계정</h1></div>
     ${isAdmin() && !rotated ? `<div class="warn-banner"><b>보안 키 교체가 필요합니다.</b> 저장소의 이전 기록에 초기 비밀번호로 열리는 파일이 남아 있어, 초기 비밀번호를 아는 사람은 지금 내용도 열 수 있습니다. 아래 <b>보안 키 교체</b>를 한 번 실행해 주세요.</div>` : ''}
+    ${!isAdmin() ? `<section class="section"><h2>내 계정</h2><p class="muted" style="margin:0">${esc(S.me.name)} (${esc(S.me.id)}) · ${ROLE[S.me.role]} — 비밀번호 변경은 관리자에게 요청해 주세요.</p></section>` : `
     <section class="section"><h2>내 계정</h2>
       <p class="muted" style="margin:0 0 12px">${esc(S.me.name)} (${esc(S.me.id)}) · ${ROLE[S.me.role]}</p>
       <div class="form-grid"><label>현재 비밀번호<input type="password" id="pwOld" autocomplete="current-password"></label><span></span>
       <label>새 비밀번호<input type="password" id="pwNew" autocomplete="new-password"></label><label>새 비밀번호 확인<input type="password" id="pwNew2" autocomplete="new-password"></label></div>
-      <p class="fine">${PW_RULE}. 문장형(예: 단어 3~4개를 이어 붙인 것)이 기억하기 쉽고 안전합니다. 비밀번호는 이 기기에서만 처리되고 어디에도 전송되지 않습니다.</p>
-      <button class="btn primary" id="pwChange">비밀번호 변경</button></section>
+      <p class="fine">비밀번호 변경은 관리자만 할 수 있습니다. 다른 사용자의 비밀번호는 아래 사용자 관리의 '비밀번호 재설정'으로 바꿔 주세요. ${PW_RULE}. 문장형(예: 단어 3~4개를 이어 붙인 것)이 기억하기 쉽고 안전합니다. 비밀번호는 이 기기에서만 처리되고 어디에도 전송되지 않습니다.</p>
+      <button class="btn primary" id="pwChange">비밀번호 변경</button></section>`}
     ${canEdit() ? `
     <section class="section"><h2>GitHub 연결 (저장)</h2>
       <p style="margin-top:0">편집 내용을 저장하려면 이 저장소에만 쓰기 권한이 있는 토큰이 필요합니다. 토큰은 <b>내 비밀번호로만 열리게</b> 따로 암호화되어, 다른 사용자는 볼 수 없습니다. 상태: ${S.token ? '<b>✅ 내 토큰 등록됨</b>' : '<b>토큰 없음</b> (저장 불가)'}</p>
@@ -876,7 +879,7 @@ function renderSettings() {
 - 비밀번호를 잊으면 관리자가 재설정해야 합니다. 관리자 비밀번호를 잊으면 복구할 수 없으니 안전한 곳에 보관하세요.
 - 공용 PC에서는 사용 후 꼭 로그아웃하고, 복사한 비밀번호가 클립보드에 남지 않게 다른 글자를 한 번 복사해 두세요.`)}</div></section></div>`;
 
-  $('#pwChange').onclick = async () => {
+  if ($('#pwChange')) $('#pwChange').onclick = async () => {
     const o = $('#pwOld').value, n = $('#pwNew').value, n2 = $('#pwNew2').value;
     if (n !== n2) return toast('새 비밀번호가 서로 다릅니다', true);
     if (!pwPolicy(n, S.me.id)) return toast(PW_RULE, true);
