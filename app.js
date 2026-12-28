@@ -67,7 +67,7 @@ const keysFor = role => keyBytesFor(S.keySet, role);
 function redact(data) { // the copy guests (열람자) receive: no account passwords, no settings
   const c = JSON.parse(JSON.stringify(data));
   for (const sh of c.sheets) for (const sec of sh.sections) sec.secrets = (sec.secrets || []).map(k => ({ ...k, pw: k.pw ? '' : '', hidden: !!k.pw }));
-  c.history = [];
+  c.history = []; delete c.shares;
   c.settings = { github: { owner: (c.settings.github || {}).owner, repo: (c.settings.github || {}).repo, branch: (c.settings.github || {}).branch } };
   return c;
 }
@@ -207,6 +207,7 @@ async function loadVaultPublic() {
 }
 async function fetchMediaBytes(id) {
   if (S.pendingMedia.has(id)) return S.pendingMedia.get(id);
+  if (S.shareId) { const r = await fetch(`share/${S.shareId}-${id}.bin`, { cache: 'force-cache' }); if (!r.ok) throw new Error('media ' + r.status); return new Uint8Array(await r.arrayBuffer()); }
   let r = await fetch(`media/${id}.bin?v=${(S.vault && S.vault.kv) || 0}`, { cache: 'force-cache' });
   if (!r.ok && ghReady()) r = await ghApi(`/contents/media/${id}.bin?ref=${encodeURIComponent(gh().branch || 'main')}`, { raw: true });
   if (!r.ok) throw new Error('media ' + r.status);
@@ -295,7 +296,7 @@ function logout(reason) {
 let lastPersist = 0;
 ['click', 'keydown', 'scroll', 'touchstart'].forEach(ev => addEventListener(ev, () => { S.lastActive = Date.now(); if (S.lastActive - lastPersist > 30000) { lastPersist = S.lastActive; persistSession(); } }, { passive: true, capture: true }));
 setInterval(() => {
-  if (S.me && Date.now() - S.lastActive > IDLE_MS) { if (S.dirty) saveDraft(); logout('idle'); }
+  if (S.me && !S.shareId && Date.now() - S.lastActive > IDLE_MS) { if (S.dirty) saveDraft(); logout('idle'); }
 }, 30000);
 
 // drafts (encrypted, text only)
@@ -345,6 +346,7 @@ async function saveAll() {
     for (const [id, bytes] of S.pendingMedia) {
       await ghPut(`media/${id}.bin`, bytes, null, `media: ${id}`);
     }
+    if (S.dek && (S.data.shares || []).length) await syncShares(JSON.parse(S.saved || '{}'));
     const vault = await sealVault(S.vault);
     const res = await ghPut('vault.json', enc.encode(JSON.stringify(vault)), cur && cur.sha, `update by ${S.me.id} · ${new Date().toLocaleString('ko-KR')}`);
     S.vault = vault; S.vaultSha = res.content.sha; S.saved = JSON.stringify(S.data); S.pendingMedia.clear();
@@ -542,9 +544,9 @@ function renderSheet(id, anchor) {
   let stepIdx = 0;
   const secs = s.sections.map(sec => sectionHtml(s, sec, sec.kind === 'step' ? stepIdx++ : 0)).join('');
   $('#view').innerHTML = `<div class="wrap">
-    <div class="crumbs"><a href="#/">홈</a> / ${esc(s.group)}</div>
+    ${S.shareId ? '<div class="edit-banner share-banner">공유 링크로 보는 화면입니다. 계정 비밀번호는 표시되지 않습니다.</div>' : `<div class="crumbs"><a href="#/">홈</a> / ${esc(s.group)}</div>`}
     ${S.editMode ? `<div class="edit-banner">편집 모드 — ${ghReady() ? '섹션 편집 후 <b>저장</b>을 누르면 바로 반영되고, 순서 변경·삭제는 자동 저장됩니다.' : '아직 GitHub 연결 전이라 변경 내용이 이 기기에만 보관됩니다. 설정에서 연결해 주세요.'}</div>` : ''}
-    <div class="page-head"><h1>${esc(s.title)}${S.editMode ? `<span class="head-actions"><button class="btn small" id="metaEdit">정보 편집</button><button class="btn small danger" id="sheetDel">페이지 삭제</button></span>` : ''}</h1>
+    <div class="page-head"><h1>${esc(s.title)}${isAdmin() && !S.shareId && SHAREABLE.includes(s.id) && !S.editMode ? `<span class="head-actions"><button class="btn small" id="shareBtn">🔗 공유 링크</button></span>` : ''}${S.editMode ? `<span class="head-actions"><button class="btn small" id="metaEdit">정보 편집</button><button class="btn small danger" id="sheetDel">페이지 삭제</button></span>` : ''}</h1>
       ${s.summary ? `<p class="summary">${esc(s.summary)}</p>` : ''}
       <div class="chips"><span class="chip ${s.group === '총무' ? 'ga' : ''}">${esc(s.group)}</span>${s.cycle ? `<span class="chip cycle">🗓 ${esc(s.cycle)}</span>` : ''}</div></div>
     ${s.sections.length > 2 ? `<nav class="toc">${s.sections.map(x => `<a href="#/s/${esc(s.id)}/${esc(x.id)}" class="${x.kind === 'memo' ? 'memo' : ''}">${esc(x.title)}</a>`).join('')}</nav>` : ''}
@@ -558,6 +560,7 @@ function renderSheet(id, anchor) {
   if (s.id === 'leave') wireLeaveCalc();
   if (anchor) { const el = document.getElementById('sec-' + anchor); el && el.scrollIntoView({ block: 'start' }); }
   $$('#view .toc a').forEach(a => a.onclick = e => { e.preventDefault(); const el = document.getElementById('sec-' + a.getAttribute('href').split('/').pop()); el && el.scrollIntoView({ behavior: 'smooth', block: 'start' }); });
+  if ($('#shareBtn')) $('#shareBtn').onclick = () => shareModal(s);
   if (!S.editMode) return;
   $$('.section [data-act]').forEach(b => b.onclick = () => {
     const secId = b.closest('[data-sec]').dataset.sec, i = s.sections.findIndex(x => x.id === secId), sec = s.sections[i];
@@ -793,6 +796,83 @@ function wireLeaveCalc() {
       <p class="fine">월차 발생일: ${P.monthly.map(d => ymd(d).slice(5)).join(', ')} (9번째 ${ymd(P.nineAt)}까지 발생분이 '최초 9개'). 1주년(${ymd(P.anniv)}) 이후의 비례 연차와 다음 해 기본 연차는 다른 직원과 같이 7월 초 1차·10월 2차 촉진 대상입니다.</p>`;
   };
   ['input', 'change'].forEach(ev => ['#lvHire', '#lvYear', '#lvRound'].forEach(id => $(id).addEventListener(ev, run)));
+}
+
+// ───────────── 공유 링크 (로그인 없이 한 페이지 열람, 계정 비밀번호 제외) ─────────────
+const SHAREABLE = ['leave'];
+const b64u = { to: u => b64.to(u).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''), from: x => b64.from(x.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - x.length % 4) % 4)) };
+const shareUrl = sh => `${location.origin}${location.pathname}#/share/${sh.id}/${sh.key}`;
+function redactSheet(sheet) { const c = JSON.parse(JSON.stringify(sheet)); for (const sec of c.sections) sec.secrets = (sec.secrets || []).map(k => ({ ...k, pw: '', hidden: !!k.pw })); return c; }
+async function ghDelete(path, message) {
+  const f = await ghGetFile(path); if (!f) return;
+  const r = await ghApi(`/contents/${path}`, { method: 'DELETE', body: JSON.stringify({ message, sha: f.sha, branch: gh().branch || 'main' }), headers: { 'Content-Type': 'application/json' } });
+  if (!r.ok) throw new Error(`GitHub ${r.status}`);
+}
+async function writeShare(sh, sheet) { // the share copy: one page, passwords removed, locked with the link's own key
+  const key = await importDek(b64u.from(sh.key));
+  sh.imgs = sh.imgs || [];
+  for (const id of new Set(sheet.sections.flatMap(x => x.images || []))) {
+    if (sh.imgs.includes(id)) continue;
+    const plainImg = await decryptMedia(id, await fetchMediaBytes(id));
+    await ghPut(`share/${sh.id}-${id}.bin`, await encryptMediaWith(key, id, plainImg), null, `share media: ${id}`);
+    sh.imgs.push(id);
+  }
+  const body = await encryptDataWith(key, { title: S.data.title, sheet: redactSheet(sheet), at: nowIso() });
+  const cur = await ghGetFile(`share/${sh.id}.json`);
+  await ghPut(`share/${sh.id}.json`, enc.encode(JSON.stringify(body)), cur && cur.sha, `share: ${sheet.title}`);
+}
+async function syncShares(prev) {
+  for (const sh of S.data.shares || []) {
+    const sheet = sheetById(sh.sheet); if (!sheet) continue;
+    const old = (prev.sheets || []).find(x => x.id === sh.sheet);
+    if (sh.fresh || JSON.stringify(sheet) !== JSON.stringify(old)) { await writeShare(sh, sheet); delete sh.fresh; }
+  }
+}
+function shareModal(s) {
+  const sh = (S.data.shares || []).find(x => x.sheet === s.id);
+  if (!sh) return modal(`<h2>${esc(s.title)} 공유 링크</h2>
+    <p>링크를 받은 사람은 <b>로그인 없이</b> 이 페이지 내용과 계산기를 볼 수 있습니다. 계정 비밀번호는 게스트와 같이 표시되지 않고, 다른 페이지는 열 수 없습니다.</p>
+    <p class="fine">링크 자체가 열쇠이므로 필요한 사람에게만 전달하세요. 페이지를 수정해 저장하면 공유 화면도 함께 갱신되고, 언제든 공유를 중지할 수 있습니다.</p>
+    <div class="actions"><button class="btn" data-x>취소</button><button class="btn primary" data-ok ${ghReady() ? '' : 'disabled'}>링크 만들기</button></div>${ghReady() ? '' : '<p class="fine">GitHub 토큰을 먼저 등록해 주세요.</p>'}`, (box, close) => {
+    box.querySelector('[data-x]').onclick = close;
+    box.querySelector('[data-ok]').onclick = async () => {
+      close();
+      const n = { id: uid() + uid(), key: b64u.to(rand(32)), sheet: s.id, createdAt: nowIso(), by: S.me.name, imgs: [], fresh: true };
+      S.data.shares = [...(S.data.shares || []), n];
+      markDirty(`공유 링크 생성: ${s.title}`);
+      if (await saveAll()) shareModal(s); else { S.data.shares = S.data.shares.filter(x => x !== n); markDirty(); }
+    };
+  });
+  modal(`<h2>${esc(s.title)} 공유 링크</h2>
+    <div class="temp-pw-row"><code>${esc(shareUrl(sh))}</code><button class="btn small" data-copy="${esc(shareUrl(sh))}">URL 복사</button></div>
+    <p class="fine">${esc(fmtDate(sh.createdAt))} ${esc(sh.by || '')} 생성 · 새로 만든 링크는 1~2분 뒤부터 열립니다. 로그인 없이 이 페이지만 보이고, 계정 비밀번호는 표시되지 않습니다.</p>
+    <div class="actions"><button class="btn danger" data-stop>공유 중지</button><button class="btn primary" data-x>닫기</button></div>`, (box, close) => {
+    wireCommon(box);
+    box.querySelector('[data-x]').onclick = close;
+    box.querySelector('[data-stop]').onclick = async () => {
+      close();
+      if (!await confirmModal('공유 중지', '이 링크로는 더 이상 열 수 없게 됩니다. 다시 공유하려면 새 링크를 만들어야 합니다.', '공유 중지', true)) return;
+      try { for (const p of [`share/${sh.id}.json`, ...(sh.imgs || []).map(i => `share/${sh.id}-${i}.bin`)]) await ghDelete(p, `share stop: ${s.title}`); }
+      catch (e) { return toast('공유 중지 실패: ' + e.message, true); }
+      S.data.shares = S.data.shares.filter(x => x !== sh);
+      markDirty(`공유 중지: ${s.title}`); if (await saveAll()) toast('공유를 중지했습니다. 1~2분 뒤 링크가 열리지 않게 됩니다.');
+    };
+  });
+}
+async function bootShare(id, key) {
+  const fail = msg => { document.body.innerHTML = `<div class="login"><div class="login-card"><h1>열 수 없는 링크입니다</h1><p class="muted">${msg}</p></div></div>`; };
+  try {
+    const r = await fetch(`share/${id}.json?t=${Date.now()}`, { cache: 'no-store' });
+    if (!r.ok) return fail('공유가 중지되었거나 잘못된 주소입니다. 방금 받은 링크라면 1~2분 뒤 새로고침해 보세요.');
+    const k = await importDek(b64u.from(key));
+    const p = await decryptData(await r.json(), k);
+    S.shareId = id; S.mk = k;
+    S.data = { title: p.title, sheets: [p.sheet], schedule: [], checklist: [], history: [], settings: { github: {} }, users: [] };
+    S.me = { h: '', id: 'share', name: '공유 링크', role: 'viewer' };
+    document.body.classList.add('share-mode');
+    $('#login').hidden = true; $('#app').hidden = false;
+    renderSheet(p.sheet.id);
+  } catch (e) { console.error(e); fail('링크 주소가 손상되었습니다. 받은 URL 전체를 그대로 붙여넣었는지 확인해 주세요.'); }
 }
 
 // search
@@ -1049,6 +1129,8 @@ async function boot() {
   if (!window.crypto || !crypto.subtle || typeof CompressionStream === 'undefined') {
     document.body.innerHTML = '<p style="padding:40px">이 브라우저는 지원되지 않습니다. 최신 Chrome, Edge, Safari를 사용해 주세요.</p>'; return;
   }
+  const sm = location.hash.match(/^#\/share\/([a-z0-9]+)\/([A-Za-z0-9_-]{40,})/);
+  if (sm) return bootShare(sm[1], sm[2]);
   try { S.vault = await loadVaultPublic(); } catch (e) { document.body.innerHTML = `<p style="padding:40px">${esc(e.message)}</p>`; return; }
   const sess = JSON.parse(sessionStorage.getItem(SKEY) || 'null');
   if (sess && Date.now() - sess.t < IDLE_MS) {
@@ -1086,6 +1168,6 @@ $('#saveBtn').onclick = saveAll;
 $('#discardBtn').onclick = async () => { if (!await confirmModal('변경 되돌리기', '저장하지 않은 모든 변경을 버리고 마지막 저장 상태로 돌아갈까요?', '되돌리기', true)) return; S.data = JSON.parse(S.saved); S.pendingMedia.clear(); localStorage.removeItem(DKEY); markDirty(); route(); };
 let sTimer;
 $('#searchInput').oninput = e => { clearTimeout(sTimer); sTimer = setTimeout(() => { const q = e.target.value.trim(); location.hash = q ? '#/search?q=' + encodeURIComponent(q) : '#/'; }, 250); };
-addEventListener('hashchange', () => { if (!S.me) return; if (S.editing && !confirm('편집 중인 섹션이 있습니다. 적용하지 않고 이동할까요?')) return; route(); });
+addEventListener('hashchange', () => { if (!S.me || S.shareId) return; if (S.editing && !confirm('편집 중인 섹션이 있습니다. 적용하지 않고 이동할까요?')) return; route(); });
 addEventListener('keydown', e => { if (e.key === 'Escape') { $('#lightbox').hidden = true; } });
 boot();

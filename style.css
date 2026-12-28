@@ -278,3 +278,7 @@ mark{background:#fde68a;border-radius:2px;padding:0 1px}
 .temp-pw-row{display:flex;align-items:center;gap:8px;margin-top:6px}
 .temp-pw-row code{font-family:var(--mono);font-size:15px;background:var(--bg);padding:4px 8px;border-radius:6px;word-break:break-all;flex:1}
 .callout-box{background:var(--info-soft);border:1px solid #d4e0ea;border-radius:8px;padding:10px 12px;font-size:13.5px;line-height:1.7;margin:8px 0}
+body.share-mode .app{grid-template-columns:1fr}
+body.share-mode .sidebar,body.share-mode .search,body.share-mode .user,body.share-mode .edit-toggle,body.share-mode #menuBtn{display:none!important}
+body.share-mode .brand{pointer-events:none}
+.share-banner{background:var(--info-soft);border-color:#d4e0ea;color:var(--info)}
