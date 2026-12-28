@@ -273,3 +273,8 @@ mark{background:#fde68a;border-radius:2px;padding:0 1px}
 .calc-expire b{font-size:16px}
 .section.calc tr.expire td{font-weight:600}
 .field code.pw-hidden{background:transparent;color:var(--muted);font-family:var(--font);padding:0}
+.temp-pw{border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:#fff;margin-bottom:8px}
+.temp-pw small{color:var(--muted)}
+.temp-pw-row{display:flex;align-items:center;gap:8px;margin-top:6px}
+.temp-pw-row code{font-family:var(--mono);font-size:15px;background:var(--bg);padding:4px 8px;border-radius:6px;word-break:break-all;flex:1}
+.callout-box{background:var(--info-soft);border:1px solid #d4e0ea;border-radius:8px;padding:10px 12px;font-size:13.5px;line-height:1.7;margin:8px 0}

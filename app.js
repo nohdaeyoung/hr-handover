@@ -336,7 +336,7 @@ async function saveAll() {
   } finally { saving = false; btn.disabled = false; btn.textContent = 'GitHub에 저장'; $('#saveMsg').textContent = '저장되지 않은 변경이 있습니다'; }
 }
 async function saveVaultOnly(msg) { // used for user/password changes — same path
-  markDirty(msg); await saveAll();
+  markDirty(msg); return saveAll();
 }
 
 // ───────────── modal helpers ─────────────
@@ -804,6 +804,9 @@ function pwPolicy(pw, id) {
   if (/(.)\1\1\1/.test(pw)) return false;
   return true;
 }
+const TOKEN_PATH_HTML = `<div class="callout-box"><b>토큰 메뉴 위치</b> — 저장소(hr-handover)의 Settings가 아니라 <b>내 계정 Settings</b>에 있습니다.<br>
+  GitHub 오른쪽 위 <b>프로필 사진</b> → <b>Settings</b> → 왼쪽 메뉴 맨 아래 <b>Developer settings</b> → <b>Personal access tokens</b> → <b>Fine-grained tokens</b><br>
+  바로가기: <a href="https://github.com/settings/personal-access-tokens" target="_blank" rel="noopener noreferrer">github.com/settings/personal-access-tokens</a> (삭제는 토큰 오른쪽 <b>Delete</b>)</div>`;
 function renderSettings() {
   const g = gh(), guess = guessRepo();
   const users = S.data.users || [];
@@ -819,7 +822,8 @@ function renderSettings() {
     ${canEdit() ? `
     <section class="section"><h2>GitHub 연결 (저장)</h2>
       <p style="margin-top:0">편집 내용을 저장하려면 이 저장소에만 쓰기 권한이 있는 토큰이 필요합니다. 토큰은 <b>내 비밀번호로만 열리게</b> 따로 암호화되어, 다른 사용자는 볼 수 없습니다. 상태: ${S.token ? '<b>✅ 내 토큰 등록됨</b>' : '<b>토큰 없음</b> (저장 불가)'}</p>
-      <ol class="steps"><li>GitHub → Settings → Developer settings → <b>Fine-grained personal access tokens</b> → Generate new token</li>
+      ${TOKEN_PATH_HTML}
+      <ol class="steps"><li><b>Generate new token</b>을 누릅니다</li>
         <li>Repository access: <b>Only select repositories</b> → 이 저장소 하나만 선택</li>
         <li>Permissions → Repository permissions → <b>Contents: Read and write</b> (그 외는 모두 No access)</li>
         <li>만료일은 짧게(90일 권장) → 생성된 토큰을 아래에 붙여넣기</li></ol>
@@ -918,7 +922,8 @@ function renderSettings() {
     promptModal(`${u.name} 비밀번호 재설정`, '새 임시 비밀번호', genPw(), async pw => {
       if (!pwPolicy(pw, u.id)) return toast(PW_RULE, true);
       const w = await wrapForUserKey(u.h, pw, keysFor(u.role)); S.vault.users = S.vault.users.map(x => x.h === u.h ? w : x); u.mustChange = true;
-      await saveVaultOnly(`비밀번호 재설정: ${u.name}`);
+      if (!await saveVaultOnly(`비밀번호 재설정: ${u.name}`)) return;
+      modal(`<h2>${esc(u.name)} 비밀번호를 재설정했습니다</h2><div class="temp-pw"><div><b>${esc(u.name)}</b> <small>${esc(u.id)}</small></div><div class="temp-pw-row"><code>${esc(pw)}</code><button class="btn small" data-copy="${esc(pw)}">복사</button></div></div><p class="fine">GitHub Pages 배포 후(보통 1~2분) 새 비밀번호로 로그인됩니다.</p><div class="actions"><button class="btn primary" data-ok>확인</button></div>`, (box, close) => { wireCommon(box); box.querySelector('[data-ok]').onclick = close; });
     });
   });
 }
@@ -981,9 +986,10 @@ async function rotateKeys() {
     localStorage.removeItem(DKEY); persistSession(); markDirty();
     await new Promise(res => modal(`<h2>보안 키 교체 완료</h2>
       <p>새 키로 모두 다시 잠그고, 저장소 기록을 현재 상태 하나로 정리했습니다.</p>
-      <p><b>이제 꼭 해 주세요:</b> GitHub → Settings → Developer settings → Fine-grained tokens에서 <b>기존 토큰을 삭제(Revoke)</b>하고, 새 토큰을 만들어 이 설정 화면에 다시 등록하세요. 기존 토큰은 예전 기록에서 읽혔을 수 있습니다.</p>
-      ${temp.length ? `<p>다른 사용자의 새 임시 비밀번호 (이 창을 닫으면 다시 볼 수 없습니다):</p><div class="secrets">${temp.map(t => `<div class="secret"><div class="svc">${esc(t.name)}<small>${esc(t.id)} · ${ROLE[t.role] || ''}</small></div><div class="field"><code>${esc(t.pw)}</code></div><div></div></div>`).join('')}</div>` : ''}
-      <div class="actions"><button class="btn primary" data-ok>확인</button></div>`, (box, close) => { box.querySelector('[data-ok]').onclick = () => { close(); res(); }; }));
+      <p><b>이제 꼭 해 주세요:</b> 기존 GitHub 토큰을 삭제하고, 새 토큰을 만들어 이 설정 화면에 다시 등록하세요. 기존 토큰은 예전 기록에서 읽혔을 수 있습니다.</p>
+      ${TOKEN_PATH_HTML}
+      ${temp.length ? `<p><b>다른 사용자의 새 임시 비밀번호</b> — 이 창을 닫으면 다시 볼 수 없으니 지금 복사해 두세요. 놓쳤다면 사용자 관리에서 '비밀번호 재설정'으로 새로 발급하면 됩니다.</p>${temp.map(t => `<div class="temp-pw"><div><b>${esc(t.name)}</b> <small>${esc(t.id)} · ${ROLE[t.role] || ''}</small></div><div class="temp-pw-row"><code>${esc(t.pw)}</code><button class="btn small" data-copy="${esc(t.pw)}">복사</button></div></div>`).join('')}` : ''}
+      <div class="actions"><button class="btn primary" data-ok>확인</button></div>`, (box, close) => { wireCommon(box); box.querySelector('[data-ok]').onclick = () => { close(); res(); }; }));
     renderSettings();
   } catch (e) {
     console.error(e);
