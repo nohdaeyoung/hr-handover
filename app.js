@@ -45,12 +45,14 @@ async function encryptMediaWith(key, id, bytes) { const { iv, ct } = await aesEn
 function parseKeys(raw) {
   if (raw.length === 32) return { d: raw, legacy: true };
   const o = JSON.parse(dec.decode(raw)); const k = {};
-  for (const x of ['d', 'g', 'm']) if (o[x]) k[x] = b64.from(o[x]);
+  for (const x of ['d', 'g', 'm', 'h']) if (o[x]) k[x] = b64.from(o[x]);
   return k;
 }
 function keyBytesFor(k, role) {
   if (k.legacy) return k.d;
-  const o = { g: b64.to(k.g), m: b64.to(k.m) }; if (role !== 'viewer') o.d = b64.to(k.d);
+  const o = { g: b64.to(k.g), m: b64.to(k.m) };
+  if (role !== 'viewer') o.d = b64.to(k.d);                        // 실무자·편집자·관리자: 계정 비밀번호 포함 원본
+  if ((role === 'admin' || role === 'editor') && k.h) o.h = b64.to(k.h); // 변경 이력: 관리자·편집자만
   return enc.encode(JSON.stringify(o));
 }
 async function setKeys(raw) {
@@ -59,15 +61,28 @@ async function setKeys(raw) {
   S.dek = k.d ? await importDek(k.d) : null;
   S.gk = k.g ? await importDek(k.g) : null;
   S.mk = k.m ? await importDek(k.m) : S.dek;
+  S.hk = k.h ? await importDek(k.h) : null;
 }
 const keysFor = role => keyBytesFor(S.keySet, role);
 function redact(data) { // the copy guests (열람자) receive: no account passwords, no settings
   const c = JSON.parse(JSON.stringify(data));
   for (const sh of c.sheets) for (const sec of sh.sections) sec.secrets = (sec.secrets || []).map(k => ({ ...k, pw: k.pw ? '' : '', hidden: !!k.pw }));
+  c.history = [];
   c.settings = { github: { owner: (c.settings.github || {}).owner, repo: (c.settings.github || {}).repo, branch: (c.settings.github || {}).branch } };
   return c;
 }
-async function readData(v) { return S.dek ? decryptData(v.data, S.dek) : decryptData(v.gdata, S.gk); }
+async function readData(v) {
+  const d = S.dek ? await decryptData(v.data, S.dek) : await decryptData(v.gdata, S.gk);
+  if (S.hk && v.hist) d.history = await decryptData(v.hist, S.hk);   // history lives in its own blob, locked with the history key
+  return d;
+}
+async function sealVault(base) { // data without history (원본), history (이력 키), redacted copy (열람자)
+  const v = { ...base, updatedAt: nowIso() };
+  if (S.hk) { v.data = await encryptDataWith(S.dek, { ...S.data, history: [] }); v.hist = await encryptDataWith(S.hk, S.data.history || []); }
+  else v.data = await encryptData(S.data);
+  if (S.gk) v.gdata = await encryptDataWith(S.gk, redact(S.data));
+  return v;
+}
 async function encryptData(obj) { const { iv, ct } = await aesEnc(S.dek, await gzip(enc.encode(JSON.stringify(obj))), 'hrv-data'); return { iv: b64.to(iv), ct: b64.to(ct) }; }
 async function decryptData(d, key = S.dek) { if (!d || !key) throw new Error('nokey'); return JSON.parse(dec.decode(await gunzip(await aesDec(key, b64.from(d.iv), b64.from(d.ct), 'hrv-data')))); }
 async function encryptMedia(id, bytes) { const { iv, ct } = await aesEnc(S.mk, bytes, 'hrv-media:' + id); const out = new Uint8Array(12 + ct.length); out.set(iv); out.set(ct, 12); return out; }
@@ -86,7 +101,8 @@ const canEdit = () => S.me && (S.me.role === 'admin' || S.me.role === 'editor');
 const isAdmin = () => S.me && S.me.role === 'admin';
 const nowIso = () => new Date().toISOString();
 const fmtDate = iso => { const d = new Date(iso); return isNaN(d) ? iso : d.toLocaleString('ko-KR', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }); };
-const ROLE = { admin: '관리자', editor: '편집자', viewer: '열람자' };
+const ROLE = { admin: '관리자', editor: '편집자', practitioner: '실무자', viewer: '열람자' };
+const canSeeHistory = () => S.me && (S.me.role === 'admin' || S.me.role === 'editor');
 const isLegacy = () => !S.keySet || S.keySet.legacy;
 
 function toast(msg, err) { const t = $('#toast'); t.textContent = msg; t.className = 'toast' + (err ? ' err' : ''); t.hidden = false; clearTimeout(t._h); t._h = setTimeout(() => t.hidden = true, err ? 5000 : 2400); }
@@ -237,6 +253,12 @@ async function login(id, pw) {
     delete S.data.settings.github.token;
     S.migrated = true;
   }
+  if (S.me.role === 'admin' && !S.keySet.legacy && !S.keySet.h) {
+    S.keySet.h = rand(32); S.hk = await importDek(S.keySet.h);
+    const bytes = keyBytesFor(S.keySet, 'admin'); S.keyRaw = bytes;
+    S.vault.users = await Promise.all(S.vault.users.map(async x => x.h === h ? await wrapForUserKey(h, pw, bytes, S.token) : x));
+    persistSession(); S.migrated = true;
+  }
 }
 function persistSession() { if (S.keyRaw && S.me) sessionStorage.setItem(SKEY, JSON.stringify({ k: b64.to(S.keyRaw), h: S.me.h, tok: S.token, g: (S.data.settings || {}).github, t: Date.now() })); }
 async function openWith(raw, h) {
@@ -245,6 +267,7 @@ async function openWith(raw, h) {
   S.saved = JSON.stringify(S.data);
   const meta = (S.data.users || []).find(x => x.h === h) || { h, id: '?', name: '사용자', role: 'viewer' };
   S.me = S.dek ? meta : { ...meta, role: 'viewer' };
+  if (!canSeeHistory()) S.data.history = [];
   persistSession();
   // freshness: GitHub Pages can lag a minute behind a save — prefer the API copy if connected
   if (ghReady()) {
@@ -321,8 +344,7 @@ async function saveAll() {
     for (const [id, bytes] of S.pendingMedia) {
       await ghPut(`media/${id}.bin`, bytes, null, `media: ${id}`);
     }
-    const vault = { ...S.vault, data: await encryptData(S.data), updatedAt: nowIso() };
-    if (S.gk) vault.gdata = await encryptDataWith(S.gk, redact(S.data));
+    const vault = await sealVault(S.vault);
     const res = await ghPut('vault.json', enc.encode(JSON.stringify(vault)), cur && cur.sha, `update by ${S.me.id} · ${new Date().toLocaleString('ko-KR')}`);
     S.vault = vault; S.vaultSha = res.content.sha; S.saved = JSON.stringify(S.data); S.pendingMedia.clear();
     localStorage.removeItem(DKEY);
@@ -376,6 +398,7 @@ function renderSidebar() {
 function renderUser() {
   $('#userBtn').textContent = `${S.me.name || S.me.id} · ${ROLE[S.me.role] || ''}`;
   $('#editToggleWrap').hidden = !canEdit();
+  $('#historyLink').hidden = !canSeeHistory();
   $('#editToggle').checked = S.editMode;
 }
 
@@ -389,7 +412,7 @@ function route() {
   let m;
   if ((m = hash.match(/^\/s\/([^/?#]+)(?:\/(.+))?/))) renderSheet(decodeURIComponent(m[1]), m[2]);
   else if (hash.startsWith('/search')) renderSearch(decodeURIComponent((hash.split('q=')[1] || '')));
-  else if (hash === '/history') renderHistory();
+  else if (hash === '/history') canSeeHistory() ? renderHistory() : ($('#view').innerHTML = '<div class="wrap"><div class="page-head"><h1>접근 권한이 없습니다</h1><p class="summary">변경 이력은 관리자·편집자만 볼 수 있습니다. <a href="#/">홈으로</a></p></div></div>');
   else if (hash === '/settings') renderSettings();
   else renderHome();
   if (!m || !m[2]) v.scrollTop = 0;
@@ -838,7 +861,7 @@ function renderSettings() {
       </tbody></table>
       <p><button class="btn" id="addUser">+ 사용자 추가</button></p>
       ${isLegacy() ? '<p class="warn-banner" style="margin:10px 0">지금은 보안 키 교체 전이라 열람자도 기술적으로는 계정 비밀번호를 열 수 있습니다(화면에서만 가려짐). <b>보안 키 교체</b>를 실행하면 열람자에게는 비밀번호를 뺀 사본만 전달됩니다.</p>' : ''}
-      <p class="fine">편집자는 내용 수정, 열람자는 보기만 가능하고 계정 비밀번호는 볼 수 없습니다(비밀번호를 뺀 별도 사본만 받음). 편집자가 저장하려면 본인 GitHub 토큰이 필요합니다. <b>사용자를 삭제한 뒤에는 보안 키 교체를 실행</b>해야 그 사람이 예전에 받은 키로 새 내용을 열 수 없습니다. 그 사람이 알던 공용 계정 비밀번호도 바꿔 주세요.</p></section>
+      <p class="fine"><b>관리자</b> 전체 · <b>편집자</b> 내용 수정과 변경 이력 · <b>실무자</b> 보기와 계정 비밀번호(변경 이력·관리 설정 불가) · <b>열람자</b> 보기만(계정 비밀번호를 뺀 별도 사본만 받음). 권한별로 받는 키가 달라 화면을 우회해도 볼 수 없습니다. 편집자가 저장하려면 본인 GitHub 토큰이 필요합니다. <b>사용자를 삭제한 뒤에는 보안 키 교체를 실행</b>해야 그 사람이 예전에 받은 키로 새 내용을 열 수 없습니다. 그 사람이 알던 공용 계정 비밀번호도 바꿔 주세요.</p></section>
     <section class="section"><h2>보안 키 교체 · 기록 정리</h2>
       <p style="margin-top:0">모든 내용과 이미지를 <b>새 암호화 키</b>로 다시 잠그고, 저장소의 <b>이전 기록(커밋)을 모두 지워</b> 현재 상태 하나만 남깁니다. 예전 비밀번호·예전 키로는 새 내용을 열 수 없게 됩니다.</p>
       <ul class="steps" style="list-style:disc"><li>실행 시점: 처음 한 번 꼭, 그리고 사용자를 삭제했거나 비밀번호 유출이 의심될 때</li>
@@ -897,7 +920,7 @@ function renderSettings() {
   $('#rotate').onclick = rotateKeys;
   $('#addUser').onclick = () => modal(`<h2>사용자 추가</h2>
     <label>아이디<input id="nuId" autocapitalize="off" spellcheck="false"></label><label>이름<input id="nuName"></label>
-    <label>권한<select id="nuRole"><option value="viewer">열람자 (계정 비밀번호 비공개)</option><option value="editor" selected>편집자</option><option value="admin">관리자</option></select></label>
+    <label>권한<select id="nuRole"><option value="viewer">열람자 — 보기만, 계정 비밀번호·변경 이력 비공개</option><option value="practitioner">실무자 — 보기 + 계정 비밀번호, 변경 이력·관리 불가</option><option value="editor" selected>편집자 — 수정 가능</option><option value="admin">관리자 — 전체</option></select></label>
     <label>임시 비밀번호<input id="nuPw" type="text" value="${esc(genPw())}"></label><p class="fine">임시 비밀번호는 메신저 기록에 남지 않게 직접 전달하고, 첫 로그인 후 변경하도록 안내하세요.</p>
     <div class="actions"><button class="btn" data-x>취소</button><button class="btn primary" data-ok>추가 후 저장</button></div>`, (box, close) => {
     box.querySelector('[data-x]').onclick = close;
@@ -945,7 +968,8 @@ async function rotateKeys() {
   const btn = $('#rotate'); btn.disabled = true;
   const status = t => { btn.textContent = t; };
   try {
-    const NK = { d: rand(32), g: rand(32), m: rand(32) };
+    const NK = { d: rand(32), g: rand(32), m: rand(32), h: rand(32) };
+    const newH = await importDek(NK.h);
     const newKey = await importDek(NK.d), newG = await importDek(NK.g), newM = await importDek(NK.m);
     const ids = [...new Set(S.data.sheets.flatMap(s => s.sections.flatMap(x => x.images || [])))];
     const files = [];
@@ -962,7 +986,7 @@ async function rotateKeys() {
     const users = [await wrapForUserKey(S.me.h, pw, myBytes, S.token)];
     for (const u of others) { const t = genPw(); temp.push({ name: u.name, id: u.id, pw: t, role: u.role }); users.push(await wrapForUserKey(u.h, t, keyBytesFor(NK, u.role))); const m = data.users.find(x => x.h === u.h); m.mustChange = true; }
     data.history.unshift({ at: nowIso(), user: S.me.name, action: '보안 키 교체 및 저장소 기록 정리' });
-    const vault = { format: 'hrvault-2', gdata: await encryptDataWith(newG, redact(data)), kv: [...rand(6)].map(b => b.toString(16).padStart(2, '0')).join(''), users, data: await encryptDataWith(newKey, data), updatedAt: nowIso() };
+    const vault = { format: 'hrvault-2', gdata: await encryptDataWith(newG, redact(data)), kv: [...rand(6)].map(b => b.toString(16).padStart(2, '0')).join(''), users, data: await encryptDataWith(newKey, { ...data, history: [] }), hist: await encryptDataWith(newH, data.history || []), updatedAt: nowIso() };
     files.push({ path: 'vault.json', bytes: enc.encode(JSON.stringify(vault)) });
 
     status('저장소 정리 중…');
@@ -1003,7 +1027,7 @@ function genPw() { const a = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ2345
 async function showApp() {
   $('#login').hidden = true; $('#app').hidden = false;
   renderUser(); route();
-  if (S.migrated) { S.migrated = false; if (ghReady()) markDirty('GitHub 토큰을 공용 데이터에서 관리자 개인 보관으로 이동'); }
+  if (S.migrated) { S.migrated = false; if (ghReady()) markDirty('보안 구조 업데이트 (토큰 개인 보관 · 변경 이력 분리)'); }
   // offer draft restore
   try {
     const raw = localStorage.getItem(DKEY);
