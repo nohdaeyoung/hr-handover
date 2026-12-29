@@ -420,7 +420,8 @@ function route() {
   else if (hash === '/settings') canOpenSettings() ? renderSettings() : ($('#view').innerHTML = '<div class="wrap"><div class="page-head"><h1>접근 권한이 없습니다</h1><p class="summary">설정은 관리자·편집자만 열 수 있습니다. 비밀번호 변경은 관리자에게 요청해 주세요. <a href="#/">홈으로</a></p></div></div>');
   else renderHome();
   if (!m || !m[2]) v.scrollTop = 0;
-  v.focus({ preventScroll: true });
+  // keep the caret in the search box while typing; elsewhere move focus to the page for keyboard users
+  if (document.activeElement !== $('#searchInput')) v.focus({ preventScroll: true });
 }
 
 function contractExpiries() {
@@ -878,7 +879,7 @@ async function bootShare(id, key) {
 // search
 function renderSearch(q) {
   const qq = q.trim().toLowerCase();
-  $('#searchInput').value = q;
+  const si = $('#searchInput'); if (si.value.trim() !== q.trim() && document.activeElement !== si) si.value = q;
   const hits = [];
   if (qq) for (const s of S.data.sheets) {
     if (s.title.toLowerCase().includes(qq) || (s.summary || '').toLowerCase().includes(qq)) hits.push({ s, sec: null, text: s.summary || '' });
