@@ -810,7 +810,7 @@ const pipeBytes = async (u, s) => new Uint8Array(await new Response(new Blob([u]
 function zipOpen(u) {
   const v = new DataView(u.buffer, u.byteOffset, u.byteLength); let e = u.length - 22;
   while (e >= 0 && v.getUint32(e, true) !== 0x06054b50) e--;
-  if (e < 0) throw new Error('엑셀(.xlsx) 파일이 아닙니다. .xls나 .xlsb 파일은 엑셀에서 .xlsx로 저장한 뒤 올려 주세요');
+  if (e < 0) throw new Error(u[0] === 0xd0 && u[1] === 0xcf ? '암호가 걸려 있거나 옛 형식(.xls)인 파일입니다. 암호를 풀거나 .xlsx 또는 .xlsb로 저장한 뒤 올려 주세요' : '엑셀 파일이 아닙니다. .xlsx 또는 .xlsb 파일을 올려 주세요');
   let p = v.getUint32(e + 16, true); const n = v.getUint16(e + 10, true), list = [];
   for (let i = 0; i < n; i++) {
     if (v.getUint32(p, true) !== 0x02014b50) throw new Error('엑셀 파일이 손상되었습니다');
@@ -821,9 +821,10 @@ function zipOpen(u) {
   }
   return list;
 }
-async function zipText(list, name) { const f = list.find(x => x.name === name); if (!f) return null; return dec.decode(f.method === 8 ? await pipeBytes(f.raw, new DecompressionStream('deflate-raw')) : f.raw); }
-async function zipSet(list, name, text) { const i = list.findIndex(x => x.name === name), b = enc.encode(text); list[i] = { ...list[i], crc: crc32(b), size: b.length, method: 8, raw: await pipeBytes(b, new CompressionStream('deflate-raw')) }; }
-function zipSave(list) {
+async function zipBytes(list, name) { const f = list.find(x => x.name === name); if (!f) return null; return f.method === 8 ? pipeBytes(f.raw, new DecompressionStream('deflate-raw')) : f.raw; }
+async function zipText(list, name) { const b = await zipBytes(list, name); return b && dec.decode(b); }
+async function zipSet(list, name, text) { const i = list.findIndex(x => x.name === name), b = typeof text === 'string' ? enc.encode(text) : text; list[i] = { ...list[i], crc: crc32(b), size: b.length, method: 8, raw: await pipeBytes(b, new CompressionStream('deflate-raw')) }; }
+function zipSave(list, mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') {
   const parts = [], cds = []; let off = 0;
   for (const f of list) {
     const nm = enc.encode(f.name), h = new DataView(new ArrayBuffer(30)), c = new DataView(new ArrayBuffer(46));
@@ -833,7 +834,7 @@ function zipSave(list) {
   }
   const cdLen = cds.reduce((a, x) => a + x.length, 0), e = new DataView(new ArrayBuffer(22));
   e.setUint32(0, 0x06054b50, true); e.setUint16(8, list.length, true); e.setUint16(10, list.length, true); e.setUint32(12, cdLen, true); e.setUint32(16, off, true);
-  return new Blob([...parts, ...cds, new Uint8Array(e.buffer)], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  return new Blob([...parts, ...cds, new Uint8Array(e.buffer)], { type: mime });
 }
 
 const colNum = c => { let a = 0; for (const x of c) a = a * 26 + x.charCodeAt(0) - 64; return a; };
@@ -890,7 +891,7 @@ function criteria(c) { // COUNTIF·SUMIF 조건
 }
 class Book {
   static async open(bytes) {
-    const b = new Book(); b.zip = zipOpen(bytes); b.sheets = {}; b.order = []; b.edits = new Map(); b.memo = new Map();
+    const zip = zipOpen(bytes); if (zip.some(f => f.name === 'xl/workbook.bin')) return BinBook.openBin(zip); const b = new Book(); b.zip = zip; b.sheets = {}; b.order = []; b.edits = new Map(); b.memo = new Map();
     const P = s => new DOMParser().parseFromString(s, 'application/xml');
     const wbt = await zipText(b.zip, 'xl/workbook.xml'); if (!wbt) throw new Error('엑셀 파일이 아닙니다');
     const rel = {}; for (const r of P(await zipText(b.zip, 'xl/_rels/workbook.xml.rels')).getElementsByTagName('Relationship')) rel[r.getAttribute('Id')] = r.getAttribute('Target').replace(/^\/xl\/|^\//, '');
@@ -920,12 +921,13 @@ class Book {
     if (cell.f) this.dropped = true;
     cell.v = v; cell.f = null; S0.maxR = Math.max(S0.maxR, r); S0.maxC = Math.max(S0.maxC, c); if (!this.edits.has(sh)) this.edits.set(sh, new Set()); this.edits.get(sh).add(ref); this.memo.clear();
   }
+  mark(sh, ref) { if (!this.edits.has(sh)) this.edits.set(sh, new Set()); this.edits.get(sh).add(ref); this.memo.clear(); }
   setFormula(sh, ref, f) { const cell = this.sheets[sh].cells.get(ref); cell.f = f; cell.dr = cell.dc = 0; cell.si = null; cell.v = null; if (!this.edits.has(sh)) this.edits.set(sh, new Set()); this.edits.get(sh).add(ref); this.dropped = true; this.memo.clear(); }
   val(sh, ref) { const [r, c] = splitRef(ref); return this.at(sh, r, c); }
   at(sh, r, c) {
     const S0 = this.sheets[sh]; if (!S0) return new XErr('#REF!'); const cell = S0.cells.get(colName(c) + r); if (!cell) return null; if (!cell.f) return cell.v;
     const k = sh + '!' + r + ',' + c; if (this.memo.has(k)) return this.memo.get(k);
-    this.memo.set(k, new XErr('#REF!')); let v; try { v = this.ev(parseFormula(cell.f), { sh, r, c, dr: cell.dr, dc: cell.dc }); if (v && v.rng) v = this.one(v); if (v == null) v = 0; } catch (e) { if (!isErr(e)) throw e; v = e; }
+    this.memo.set(k, new XErr('#REF!')); let v; try { v = this.ev(parseFormula(cell.f), { sh, r, c, dr: cell.dr, dc: cell.dc }); if (v && v.rng) v = this.one(v); if (v == null) v = 0; } catch (e) { if (isErr(e)) v = e; else { (this.unsup = this.unsup || new Set()).add(`${sh}!${colName(c)}${r}`); v = cell.cache ?? 0; } } // 웹에서 계산하지 못하는 수식은 엑셀이 저장해 둔 값을 쓴다
     this.memo.set(k, v); return v;
   }
   one(v) { return v && v.rng ? this.at(v.sh, v.r1, v.c1) : v; }
@@ -961,6 +963,17 @@ class Book {
       case 'TEXT': return fmtValue(N(A(0)), T(A(1))).text;
       case 'CEILING.MATH': { const v = N(A(0)), s = n.args.length > 1 ? N(A(1)) : 1; return s ? +(Math.ceil(+(v / s).toFixed(10)) * s).toFixed(10) : 0; }
       case 'DATEDIF': { const a = Math.floor(N(A(0))), b = Math.floor(N(A(1))), u = T(A(2)).toLowerCase(); if (a > b) throw new XErr('#NUM!'); if (u === 'd') return b - a; const p = serialDate(a), q = serialDate(b); let mo = (q.getUTCFullYear() - p.getUTCFullYear()) * 12 + q.getUTCMonth() - p.getUTCMonth(); if (q.getUTCDate() < p.getUTCDate()) mo--; if (u === 'm') return mo; if (u === 'y') return Math.floor(mo / 12); throw new XErr('#NUM!'); }
+      case 'AVERAGE': case 'MIN': case 'COUNT': { const a = []; for (let i = 0; i < n.args.length; i++) { const v = R(i), rg = v && v.rng; for (const y of this.each(v)) { if (isErr(y)) { if (n.f === 'COUNT') continue; throw y; } if (typeof y === 'number') a.push(y); else if (!rg && y != null) a.push(N(y)); } } if (n.f === 'COUNT') return a.length; if (n.f === 'MIN') return a.length ? Math.min(...a) : 0; if (!a.length) throw new XErr('#DIV/0!'); return a.reduce((p, q) => p + q, 0) / a.length; }
+      case 'ABS': return Math.abs(N(A(0))); case 'INT': return Math.floor(N(A(0)));
+      case 'ROUND': case 'ROUNDUP': case 'ROUNDDOWN': { const v = N(A(0)), k = 10 ** N(A(1)), q = +(Math.abs(v) * k).toPrecision(15); return Math.sign(v) * (n.f === 'ROUND' ? Math.round(q) : n.f === 'ROUNDUP' ? Math.ceil(q) : Math.floor(q)) / k; }
+      case 'YEAR': return serialDate(Math.floor(N(A(0)))).getUTCFullYear(); case 'MONTH': return serialDate(Math.floor(N(A(0)))).getUTCMonth() + 1; case 'DAY': return serialDate(Math.floor(N(A(0)))).getUTCDate(); case 'DATE': return serialOf(N(A(0)), N(A(1)), N(A(2)));
+      case 'WEEKDAY': { const w = serialDate(Math.floor(N(A(0)))).getUTCDay(), k = n.args.length > 1 ? N(A(1)) : 1; if (k > 3) throw new Error('WEEKDAY'); return k === 1 ? w + 1 : k === 2 ? (w || 7) : (w + 6) % 7; }
+      case 'ISNUMBER': return typeof A(0) === 'number'; case 'ISTEXT': return typeof A(0) === 'string'; case 'ISBLANK': return A(0) == null; case 'LEN': return T(A(0)).length; case 'LEFT': return T(A(0)).slice(0, n.args.length > 1 ? N(A(1)) : 1); case 'RIGHT': { const k = n.args.length > 1 ? N(A(1)) : 1; return k ? T(A(0)).slice(-k) : ''; } case 'MID': return T(A(0)).substr(N(A(1)) - 1, N(A(2))); case 'CONCATENATE': return n.args.map((_, i) => T(A(i))).join('');
+      case 'CHOOSE': { const k = Math.floor(N(A(0))); if (k < 1 || k >= n.args.length) throw new XErr('#VALUE!'); return R(k); }
+      case 'INDIRECT': { const p = parseFormula(T(A(0))); if (p.t !== 'ref') throw new XErr('#REF!'); const v = this.ev(p, { ...x, dr: 0, dc: 0 }); if (!this.sheets[v.sh]) throw new XErr('#REF!'); return v; }
+      case 'INDEX': { const g = R(0), r = N(A(1)), c = n.args.length > 2 ? N(A(2)) : 0; if (!g || !g.rng || (!r && !c)) throw new Error('INDEX'); const one = g.r1 === g.r2 && n.args.length < 3, rr = one ? g.r1 : g.r1 + (r || 1) - 1, cc = one ? g.c1 + r - 1 : g.c1 + (c || 1) - 1; if (rr > g.r2 || cc > g.c2) throw new XErr('#REF!'); return { ...g, r1: rr, r2: rr, c1: cc, c2: cc }; }
+      case 'MATCH': { const k = A(0), g = R(1), ty = n.args.length > 2 ? N(A(2)) : 1; if (isErr(k)) throw k; if (ty) throw new Error('MATCH'); const f = typeof k === 'string' ? criteria('=' + k) : v => v === k; let i = 0; for (const v of this.each(g)) { i++; if (f(v)) return i; } throw new XErr('#N/A'); }
+      case 'COUNTIFS': { const g0 = R(0), cs = []; for (let i = 0; i < n.args.length; i += 2) cs.push([R(i), criteria(A(i + 1))]); let s = 0; pair(g0, g0, (_, __, r, k) => { if (cs.every(([g, f]) => f(this.at(g.sh, g.r1 + r, g.c1 + k)))) s++; }); return s; }
       case 'COUNTIF': { const f = criteria(A(1)); let s = 0; for (const v of this.each(R(0))) if (f(v)) s++; return s; }
       case 'SUMIF': { const rg = R(0), f = criteria(A(1)), sr = n.args[2] ? R(2) : rg; let s = 0; pair(rg, sr, (k, v) => { if (f(k)) { if (isErr(v)) throw v; if (typeof v === 'number') s += v; } }); return s; }
       case 'AVERAGEIF': { const rg = R(0), f = criteria(A(1)), sr = n.args[2] ? R(2) : rg; let s = 0, c = 0; pair(rg, sr, (k, v) => { if (f(k)) { if (isErr(v)) throw v; if (typeof v === 'number') { s += v; c++; } } }); if (!c) throw new XErr('#DIV/0!'); return s / c; }
@@ -993,10 +1006,12 @@ class Book {
       if (hit) await zipSet(zip, S0.path, xml);
     }
     let wb = await zipText(zip, 'xl/workbook.xml'); if (!/fullCalcOnLoad/.test(wb)) { wb = /<calcPr[^>]*\/>/.test(wb) ? wb.replace(/<calcPr([^>]*?)\/>/, '<calcPr$1 fullCalcOnLoad="1"/>') : wb.replace(/<\/workbook>/, '<calcPr fullCalcOnLoad="1"/></workbook>'); await zipSet(zip, 'xl/workbook.xml', wb); }
+    await this.dropCalcChain(zip); return zipSave(zip);
+  }
+  async dropCalcChain(zip) {
     if (this.dropped) { // 수식 칸이 값으로 바뀌면 계산 순서 목록은 엑셀이 다시 만들게 한다
-      const i = zip.findIndex(f => f.name === 'xl/calcChain.xml'); if (i >= 0) { zip.splice(i, 1); await zipSet(zip, '[Content_Types].xml', (await zipText(zip, '[Content_Types].xml')).replace(/<Override[^>]*calcChain[^>]*\/>/, '')); await zipSet(zip, 'xl/_rels/workbook.xml.rels', (await zipText(zip, 'xl/_rels/workbook.xml.rels')).replace(/<Relationship [^>]*calcChain[^>]*\/>/, '')); }
+      const i = zip.findIndex(f => /^xl\/calcChain\.(xml|bin)$/.test(f.name)); if (i >= 0) { zip.splice(i, 1); await zipSet(zip, '[Content_Types].xml', (await zipText(zip, '[Content_Types].xml')).replace(/<Override[^>]*calcChain[^>]*\/>/, '')); const rel = zip.find(f => /^xl\/_rels\/workbook\.(xml|bin)\.rels$/.test(f.name)).name; await zipSet(zip, rel, (await zipText(zip, rel)).replace(/<Relationship [^>]*calcChain[^>]*\/>/, '')); }
     }
-    return zipSave(zip);
   }
   addCells(xml, S0, refs, body) {
     const by = {}; for (const ref of refs) { const c = S0.cells.get(ref); (by[c.r] = by[c.r] || []).push([c.c, ref, c]); }
@@ -1009,17 +1024,19 @@ class Book {
     return xml.replace(/<dimension ref="[^"]*"\/>/, d => { const m = d.match(/ref="([A-Z]+)(\d+):([A-Z]+)(\d+)"/); return m ? `<dimension ref="${m[1]}${m[2]}:${colName(Math.max(colNum(m[3]), S0.maxC))}${Math.max(+m[4], S0.maxR)}"/>` : d; });
   }
   // ── 서식
+  themeColors() {
+    const P = s => new DOMParser().parseFromString(s, 'application/xml'), th = []; if (this.themeXml) { const cs = P(this.themeXml).getElementsByTagNameNS('*', 'clrScheme')[0]; for (const e of cs ? cs.children : []) { const c = e.children[0]; th.push(c.getAttribute('lastClr') || c.getAttribute('val')); } [th[0], th[1], th[2], th[3]] = [th[1], th[0], th[3], th[2]]; } return th;
+  }
   styles() {
     if (this._st) return this._st; const P = s => new DOMParser().parseFromString(s, 'application/xml'), d = P(this.stylesXml), kid = (e, n) => e ? [...e.children].find(c => c.localName === n) : null, kids = (n, c) => { const e = kid(d.documentElement, n); return e ? [...e.children].filter(y => y.localName === c) : []; };
-    const th = []; if (this.themeXml) { const cs = P(this.themeXml).getElementsByTagNameNS('*', 'clrScheme')[0]; for (const e of cs ? cs.children : []) { const c = e.children[0]; th.push(c.getAttribute('lastClr') || c.getAttribute('val')); } [th[0], th[1], th[2], th[3]] = [th[1], th[0], th[3], th[2]]; }
-    const ci = [...d.getElementsByTagName('rgbColor')].map(e => e.getAttribute('rgb').slice(2)), STD = '000000,FFFFFF,FF0000,00FF00,0000FF,FFFF00,FF00FF,00FFFF,000000,FFFFFF,FF0000,00FF00,0000FF,FFFF00,FF00FF,00FFFF,800000,008000,000080,808000,800080,008080,C0C0C0,808080,9999FF,993366,FFFFCC,CCFFFF,660066,FF8080,0066CC,CCCCFF,000080,FF00FF,FFFF00,00FFFF,800080,800000,008080,0000FF,00CCFF,CCFFFF,CCFFCC,FFFF99,99CCFF,FF99CC,CC99FF,FFCC99,3366FF,33CCCC,99CC00,FFCC00,FF9900,FF6600,666699,969696,003366,339966,003300,333300,993300,993366,333399,333333'.split(',');
+    const th = this.themeColors();
+    const ci = [...d.getElementsByTagName('rgbColor')].map(e => e.getAttribute('rgb').slice(2)), STD = Book.STDCOL;
     const color = e => { if (!e) return ''; let h = e.getAttribute('rgb') ? e.getAttribute('rgb').slice(-6) : e.hasAttribute('theme') ? th[+e.getAttribute('theme')] : e.hasAttribute('indexed') ? (ci.length ? ci : STD)[+e.getAttribute('indexed')] : ''; if (!h) return ''; const t = +(e.getAttribute('tint') || 0); if (t) h = tint(h, t); return '#' + h; };
     const font = f => ({ b: !!kid(f, 'b'), i: !!kid(f, 'i'), st: !!kid(f, 'strike'), sz: +(kid(f, 'sz') ? kid(f, 'sz').getAttribute('val') : 0), col: color(kid(f, 'color')) }), fill = (f, dx) => { const p = kid(f, 'patternFill'); if (!p) return ''; const t = p.getAttribute('patternType'); if (dx) return color(kid(p, 'bgColor')) || color(kid(p, 'fgColor')); return !t || t === 'none' ? '' : color(kid(p, 'fgColor')); };
     const W = { thin: '1px solid', hair: '1px dotted', dotted: '1px dotted', dashed: '1px dashed', dashDot: '1px dashed', medium: '2px solid', mediumDashed: '2px dashed', thick: '3px solid', double: '3px double' }, border = b => { const o = {}; for (const s of ['left', 'right', 'top', 'bottom']) { const e = kid(b, s), t = e && e.getAttribute('style'); o[s] = t ? `${W[t] || '1px solid'} ${color(kid(e, 'color')) || '#000'}` : ''; } return o; };
     const nf = {}; for (const e of kids('numFmts', 'numFmt')) nf[e.getAttribute('numFmtId')] = e.getAttribute('formatCode');
-    const BI = { 0: 'General', 1: '0', 2: '0.00', 3: '#,##0', 4: '#,##0.00', 9: '0%', 10: '0.00%', 14: 'yyyy-mm-dd', 20: 'h:mm', 21: 'h:mm:ss', 22: 'yyyy-mm-dd h:mm', 37: '#,##0', 38: '#,##0', 41: '#,##0', 43: '#,##0.00', 45: 'mm:ss', 46: '[h]:mm:ss', 49: '@' };
     const F = kids('fonts', 'font').map(font), L = kids('fills', 'fill').map(f => fill(f)), Bd = kids('borders', 'border').map(border);
-    const xf = kids('cellXfs', 'xf').map(e => { const a = kid(e, 'alignment'), g = n => a ? a.getAttribute(n) : null, id = e.getAttribute('numFmtId'); return { font: F[+e.getAttribute('fontId')] || {}, fill: L[+e.getAttribute('fillId')] || '', bd: Bd[+e.getAttribute('borderId')] || {}, fmt: nf[id] || BI[id] || 'General', h: g('horizontal'), v: g('vertical'), wrap: g('wrapText') === '1', ind: +(g('indent') || 0) }; });
+    const xf = kids('cellXfs', 'xf').map(e => { const a = kid(e, 'alignment'), g = n => a ? a.getAttribute(n) : null, id = e.getAttribute('numFmtId'); return { font: F[+e.getAttribute('fontId')] || {}, fill: L[+e.getAttribute('fillId')] || '', bd: Bd[+e.getAttribute('borderId')] || {}, fmt: nf[id] || Book.BUILTIN[id] || 'General', h: g('horizontal'), v: g('vertical'), wrap: g('wrapText') === '1', ind: +(g('indent') || 0) }; });
     const dxf = kids('dxfs', 'dxf').map(e => ({ fill: kid(e, 'fill') ? fill(kid(e, 'fill'), true) : '', font: kid(e, 'font') ? font(kid(e, 'font')) : null }));
     return this._st = { xf, dxf };
   }
@@ -1072,6 +1089,8 @@ class Book {
     return h + '</tbody></table>';
   }
 }
+Book.STDCOL = '000000,FFFFFF,FF0000,00FF00,0000FF,FFFF00,FF00FF,00FFFF,000000,FFFFFF,FF0000,00FF00,0000FF,FFFF00,FF00FF,00FFFF,800000,008000,000080,808000,800080,008080,C0C0C0,808080,9999FF,993366,FFFFCC,CCFFFF,660066,FF8080,0066CC,CCCCFF,000080,FF00FF,FFFF00,00FFFF,800080,800000,008080,0000FF,00CCFF,CCFFFF,CCFFCC,FFFF99,99CCFF,FF99CC,CC99FF,FFCC99,3366FF,33CCCC,99CC00,FFCC00,FF9900,FF6600,666699,969696,003366,339966,003300,333300,993300,993366,333399,333333'.split(',');
+Book.BUILTIN = { 0: 'General', 1: '0', 2: '0.00', 3: '#,##0', 4: '#,##0.00', 9: '0%', 10: '0.00%', 14: 'yyyy-mm-dd', 20: 'h:mm', 21: 'h:mm:ss', 22: 'yyyy-mm-dd h:mm', 37: '#,##0', 38: '#,##0', 41: '#,##0', 43: '#,##0.00', 45: 'mm:ss', 46: '[h]:mm:ss', 49: '@' };
 function tint(h, t) {
   const c = [0, 2, 4].map(i => parseInt(h.substr(i, 2), 16) / 255), mx = Math.max(...c), mn = Math.min(...c); let l = (mx + mn) / 2, s = 0, u = 0; const d = mx - mn;
   if (d) { s = l > .5 ? d / (2 - mx - mn) : d / (mx + mn); u = mx === c[0] ? (c[1] - c[2]) / d + (c[1] < c[2] ? 6 : 0) : mx === c[1] ? (c[2] - c[0]) / d + 2 : (c[0] - c[1]) / d + 4; u /= 6; }
@@ -1092,6 +1111,115 @@ function fmtValue(v, code) { // 엑셀 표시 형식
   const m = f.match(/[#0?][#0?,]*(?:\.([0#?]+))?/); if (!m) return { text: back(f).trim(), color };
   const pct = f.includes('%'), dp = m[1] ? m[1].length : 0; let t = Math.abs(pct ? n * 100 : n).toFixed(dp); if (/,/.test(m[0])) t = t.replace(/\B(?=(\d{3})+(?!\d))(?<!\.\d*)/g, ','); if (n < 0) t = '-' + t;
   return { text: back(f.slice(0, m.index) + t + f.slice(m.index + m[0].length)).trim(), color };
+}
+
+// ───────────── .xlsb (이진 엑셀) — 기록 단위로 읽고, 바꾼 칸의 기록만 고쳐 같은 형식으로 저장 ─────────────
+const BERR = { 0: '#NULL!', 7: '#DIV/0!', 15: '#VALUE!', 23: '#REF!', 29: '#NAME?', 36: '#NUM!', 42: '#N/A' };
+const BFN = { 0: 'COUNT', 1: 'IF', 2: 'ISNA', 3: 'ISERROR', 4: 'SUM', 5: 'AVERAGE', 6: 'MIN', 7: 'MAX', 8: 'ROW', 9: 'COLUMN', 24: 'ABS,1', 25: 'INT,1', 27: 'ROUND,2', 29: 'INDEX', 31: 'MID,3', 32: 'LEN,1', 33: 'VALUE,1', 34: 'TRUE,0', 35: 'FALSE,0', 36: 'AND', 37: 'OR', 38: 'NOT,1', 39: 'MOD,2', 48: 'TEXT,2', 64: 'MATCH', 65: 'DATE,3', 66: 'TIME,3', 67: 'DAY,1', 68: 'MONTH,1', 69: 'YEAR,1', 70: 'WEEKDAY', 71: 'HOUR,1', 72: 'MINUTE,1', 73: 'SECOND,1', 74: 'NOW,0', 76: 'ROWS,1', 77: 'COLUMNS,1', 78: 'OFFSET', 82: 'SEARCH', 100: 'CHOOSE', 101: 'HLOOKUP', 102: 'VLOOKUP', 115: 'LEFT', 116: 'RIGHT', 118: 'TRIM,1', 120: 'SUBSTITUTE', 124: 'FIND', 126: 'ISERR,1', 127: 'ISTEXT,1', 128: 'ISNUMBER,1', 129: 'ISBLANK,1', 148: 'INDIRECT', 169: 'COUNTA', 212: 'ROUNDUP,2', 213: 'ROUNDDOWN,2', 216: 'RANK', 221: 'TODAY,0', 228: 'SUMPRODUCT', 288: 'CEILING,2', 336: 'CONCATENATE', 344: 'SUBTOTAL', 345: 'SUMIF', 346: 'COUNTIF,2', 347: 'COUNTBLANK,1', 351: 'DATEDIF,3', 480: 'IFERROR,2', 481: 'COUNTIFS', 482: 'SUMIFS', 483: 'AVERAGEIF', 484: 'AVERAGEIFS' };
+class Rd { // 바이트 읽기
+  constructor(u, p = 0) { this.u = u; this.p = p; this.v = new DataView(u.buffer, u.byteOffset, u.byteLength); }
+  u8() { return this.v.getUint8(this.p++); } u16() { this.p += 2; return this.v.getUint16(this.p - 2, true); } i16() { this.p += 2; return this.v.getInt16(this.p - 2, true); } u32() { this.p += 4; return this.v.getUint32(this.p - 4, true); } i32() { this.p += 4; return this.v.getInt32(this.p - 4, true); } f64() { this.p += 8; return this.v.getFloat64(this.p - 8, true); }
+  chars(n) { let s = ''; for (let i = 0; i < n; i++) s += String.fromCharCode(this.u16()); return s; } str() { const n = this.u32(); return n === 0xffffffff ? '' : this.chars(n); }
+}
+function binRecs(u) { const out = []; let p = 0; while (p < u.length) { const at = p; let t = u[p++]; if (t & 128) t = (t & 127) | ((u[p++] & 127) << 7); let n = 0, k = 0, b; do { b = u[p++]; n |= (b & 127) << (7 * k++); } while (b & 128 && k < 4); out.push({ t, d: u.subarray(p, p + n), raw: u.subarray(at, p + n) }); p += n; } return out; }
+function binRec(t, d) { const h = t < 128 ? [t] : [(t & 127) | 128, t >> 7]; let n = d.length; do { const b = n & 127; n >>= 7; h.push(n ? b | 128 : b); } while (n); const o = new Uint8Array(h.length + d.length); o.set(h); o.set(d, h.length); return o; }
+const joinU8 = a => { const o = new Uint8Array(a.reduce((s, x) => s + x.length, 0)); let p = 0; for (const x of a) { o.set(x, p); p += x.length; } return o; };
+const le = (n, b) => { const o = new Uint8Array(b); for (let i = 0; i < b; i++) o[i] = (n >>> (8 * i)) & 255; return o; }, leF = v => new Uint8Array(new Float64Array([v]).buffer), leS = s => { const o = new Uint8Array(4 + s.length * 2); o.set(le(s.length, 4)); for (let i = 0; i < s.length; i++) { o[4 + i * 2] = s.charCodeAt(i) & 255; o[5 + i * 2] = s.charCodeAt(i) >> 8; } return o; };
+const quoteSheet = s => `'${s.replace(/'/g, "''")}'!`;
+class BinBook extends Book {
+  static async openBin(zip) {
+    const b = new BinBook(); b.bin = true; b.zip = zip; b.sheets = {}; b.order = []; b.edits = new Map(); b.memo = new Map();
+    const P = s => new DOMParser().parseFromString(s, 'application/xml'), rel = {}; for (const r of P(await zipText(zip, 'xl/_rels/workbook.bin.rels')).getElementsByTagNameNS('*', 'Relationship')) rel[r.getAttribute('Id')] = r.getAttribute('Target').replace(/^\/xl\/|^\//, '');
+    b.names = []; b.xti = []; const tabs = [], sup = []; for (const { t, d } of binRecs(await zipBytes(zip, 'xl/workbook.bin'))) {
+      if (t === 156) { const r = new Rd(d, 8), id = r.str(); tabs.push({ id, name: r.str() }); } else if (t === 357) sup.push('self'); else if (t === 355 || t === 358 || t === 359 || t === 667) sup.push(t === 358 ? 'same' : ''); else if (t === 362) { const r = new Rd(d), n = r.u32(); for (let i = 0; i < n; i++) b.xti.push([r.u32(), r.i32(), r.i32()]); } else if (t === 39) { const r = new Rd(d, 9); b.names.push(r.str()); }
+    }
+    b.tabs = tabs.map(x => x.name); b.sup = sup; b.sst = []; const st = await zipBytes(zip, 'xl/sharedStrings.bin'); if (st) for (const { t, d } of binRecs(st)) if (t === 19) b.sst.push(new Rd(d, 1).str()); b.sstIdx = new Map(); b.sst.forEach((s, i) => b.sstIdx.has(s) || b.sstIdx.set(s, i));
+    for (const { id, name } of tabs) { const path = 'xl/' + rel[id], u = await zipBytes(zip, path); if (!u) continue; const recs = binRecs(u); if (!recs.some(r => r.t === 145)) continue; b.sheets[name] = { name, path, recs }; b.readSheet(b.sheets[name]); b.order.push(name); }
+    b.stylesBin = await zipBytes(zip, 'xl/styles.bin'); b.themeXml = await zipText(zip, 'xl/theme/theme1.xml'); return b;
+  }
+  readSheet(S0) {
+    const cells = new Map(), rows = {}, cols = {}, merges = [], cf = [], shr = [], later = []; let r = -1, maxR = 0, maxC = 0, rows0 = 0, dw = 8.43, dh = 16.5, fx = 0, fy = 0, cur = null;
+    S0.recs.forEach(({ t, d }, i) => {
+      if (t === 0) { const q = new Rd(d); r = q.u32() + 1; q.p = 8; const h = q.u16() / 20, f = d[11]; rows[r] = { h: f & 16 ? 0 : h }; }
+      else if (t >= 1 && t <= 11) {
+        const q = new Rd(d), c = q.u32() + 1, s = q.u16() | (q.u8() << 16); q.p = 8; const cell = { r, c, s, v: null, f: null, rec: i };
+        if (t === 2) { const k = q.u32(); let x = k & 2 ? (k | 0) >> 2 : new DataView(new Uint8Array([0, 0, 0, 0, ...le(k & ~3, 4)]).buffer).getFloat64(0, true); cell.v = k & 1 ? x / 100 : x; } else if (t === 3 || t === 11) cell.v = new XErr(BERR[q.u8()] || '#N/A'); else if (t === 4 || t === 10) cell.v = !!q.u8(); else if (t === 5 || t === 9) cell.v = q.f64(); else if (t === 6 || t === 8) cell.v = q.str(); else if (t === 7) cell.v = this.sst[q.u32()] ?? '';
+        if (t >= 8) { cell.cache = cell.v; cell.tail = q.p; q.p += 2; const n = q.u32(), at = q.p; cell.dr = cell.dc = 0; if (d[at] === 1) { later.push([cell, new Rd(d, at + 1).u32() + 1]); } else cell.f = this.fml(d, at, n, r, c); }
+        cells.set(colName(c) + r, cell); rows0 = Math.max(rows0, r); if (cell.v != null || t >= 8) { maxR = Math.max(maxR, r); maxC = Math.max(maxC, c); } cur = cell;
+      }
+      else if (t === 427) { const q = new Rd(d), g = { r1: q.u32() + 1, r2: q.u32() + 1, c1: q.u32() + 1, c2: q.u32() + 1, n: q.u32(), d }; g.at = q.p; g.row = cur && cur.r; shr.push(g); if (cur) cur.si = 'm'; }
+      else if (t === 426 && cur) { cur.f = 'UNSUPPORTED()'; cur.si = 'm'; }
+      else if (t === 60) { const q = new Rd(d), a = q.u32() + 1, b = q.u32() + 1, w = q.u32() / 256; q.p += 4; const f = q.u16(); for (let c = a; c <= Math.min(b, 200); c++) cols[c] = { w: f & 1 ? 0 : w }; }
+      else if (t === 485) { const q = new Rd(d), g = q.u32(), n = q.u16(); dh = q.u16() / 20; dw = g !== 0xffffffff ? g / 256 : n + .71; }
+      else if (t === 176) { const q = new Rd(d); merges.push({ r1: q.u32() + 1, r2: q.u32() + 1, c1: q.u32() + 1, c2: q.u32() + 1 }); }
+      else if (t === 151) { const q = new Rd(d), x = q.f64(), y = q.f64(); if (d[28] & 1) { fx = x; fy = y; } }
+      else if (t === 461) { const q = new Rd(d, 8), n = q.u32(), rg = []; for (let k = 0; k < n; k++) { const a = q.u32() + 1, b = q.u32() + 1; rg.push({ r1: a, r2: b, c1: q.u32() + 1, c2: q.u32() + 1 }); } cf.g = rg; }
+      else if (t === 463 && cf.g) { try { const q = new Rd(d), ty = q.u32(); q.u32(); const dx = q.i32(), pr = q.u32(), par = q.u32(); q.p += 10; const nf = [q.u32(), q.u32(), q.u32()]; q.str(); const o = cf.g[0], fs = []; for (const k of nf) if (k) { const n = q.u32(); fs.push(this.fml(d, q.p, n, o.r1, o.c1)); q.p += n; q.p += q.u32(); } if (ty === 1 || ty === 2) cf.push({ rg: cf.g, type: ty === 1 ? 'cellIs' : 'expression', op: ['', 'between', 'notBetween', 'equal', 'notEqual', 'greaterThan', 'lessThan', 'greaterThanOrEqual', 'lessThanOrEqual'][par], dx, pr, fs }); } catch (e) { console.warn('조건부 서식 건너뜀', e); } }
+    });
+    for (const [cell, row] of later) { const g = shr.filter(x => cell.r >= x.r1 && cell.r <= x.r2 && cell.c >= x.c1 && cell.c <= x.c2), h = g.find(x => x.row === row) || g[0]; cell.f = h ? this.fml(h.d, h.at, h.n, cell.r, cell.c) : 'UNSUPPORTED()'; }
+    cf.sort((a, b) => a.pr - b.pr); Object.assign(S0, { cells, maxR, maxC, rows0, lay: { cols, rows, merges, cf, dw, dh, fx, fy } });
+  }
+  fml(d, at, n, r, c) { try { return this.ptg(d, at, n, r, c); } catch (e) { return 'UNSUPPORTED()'; } } // 해석하지 못하면 저장된 값을 쓴다
+  xtiName(i) { const x = this.xti[i]; if (!x || !['self', 'same'].includes(this.sup[x[0]]) || x[1] !== x[2] || x[1] < 0) throw new Error('외부 참조'); return quoteSheet(this.tabs[x[1]]); }
+  ptg(d, at, n, r0, c0) { // 수식 토큰(역순)을 글자 수식으로
+    const q = new Rd(d, at), end = at + n, st = [], OP = { 3: '+', 4: '-', 5: '*', 6: '/', 7: '^', 8: '&', 9: '<', 10: '<=', 11: '=', 12: '>=', 13: '>', 14: '<>' }, bad = () => { throw new Error('ptg'); };
+    const loc = rel => { const r = q.u32(), k = q.u16(); return [r, k, rel]; }, nm = ([r, k, rel]) => { let c = k & 0x3fff; if (rel) { if (k & 0x8000) r = (r0 - 1 + r) & 0xfffff; if (k & 0x4000) c = (c0 - 1 + c) & 0x3fff; } return [r + 1, c + 1]; };
+    const ref = a => { const [r, c] = nm(a); return colName(c) + r; }, area = rel => { const a = q.u32(), b = q.u32(), x = q.u16(), y = q.u16(), [r1, c1] = nm([a, x, rel]), [r2, c2] = nm([b, y, rel]); return r1 === 1 && r2 === 1048576 ? `${colName(c1)}:${colName(c2)}` : `${colName(c1)}${r1}:${colName(c2)}${r2}`; };
+    const call = (name, k) => { const a = k ? st.splice(-k) : []; if (a.length !== k) bad(); st.push(`${name}(${a.join(',')})`); };
+    while (q.p < end) {
+      let t = q.u8(); if (t >= 0x40) t = (t & 0x1f) | 0x20;
+      if (OP[t]) { const b = st.pop(), a = st.pop(); st.push(`(${a}${OP[t]}${b})`); } else switch (t) {
+        case 0x12: st.push(`(+${st.pop()})`); break; case 0x13: st.push(`(-${st.pop()})`); break; case 0x14: st.push(`(${st.pop()}%)`); break; case 0x15: break; case 0x16: st.push(''); break;
+        case 0x17: st.push(`"${q.chars(q.u16()).replace(/"/g, '""')}"`); break; case 0x1c: st.push(BERR[q.u8()] || bad()); break; case 0x1d: st.push(q.u8() ? 'TRUE' : 'FALSE'); break; case 0x1e: st.push(String(q.u16())); break; case 0x1f: st.push(String(q.f64())); break;
+        case 0x19: { const a = q.u8(); if (a & 4) { const k = q.u16(); q.p += (k + 1) * 2; } else { q.p += 2; if (a & 16) call('SUM', 1); } break; }
+        case 0x21: { const f = (BFN[q.u16()] || bad()).split(','); if (f.length < 2) bad(); call(f[0], +f[1]); break; }
+        case 0x22: { const k = q.u8(), i = q.u16(); if (i === 255) { const a = st.splice(-k), name = a.shift(); if (!/^_xlfn\.[A-Z.]+$/.test(name)) bad(); st.push(`${name}(${a.join(',')})`); } else call((BFN[i & 0x7fff] || bad()).split(',')[0], k); break; }
+        case 0x23: st.push(this.names[q.u32() - 1] || bad()); break;
+        case 0x24: st.push(ref(loc(false))); break; case 0x25: st.push(area(false)); break; case 0x2c: st.push(ref(loc(true))); break; case 0x2d: st.push(area(true)); break;
+        case 0x26: case 0x27: case 0x28: q.p += 6; break; case 0x29: q.p += 2; break; case 0x2a: q.p += 6; st.push('#REF!'); break; case 0x2b: q.p += 12; st.push('#REF!'); break;
+        case 0x3a: { const s = this.xtiName(q.u16()); st.push(s + ref(loc(false))); break; } case 0x3b: { const s = this.xtiName(q.u16()); st.push(s + area(false)); break; } case 0x3c: q.p += 8; st.push('#REF!'); break; case 0x3d: q.p += 14; st.push('#REF!'); break;
+        default: bad();
+      }
+    }
+    if (st.length !== 1) bad(); return st[0];
+  }
+  layout(name) { return this.sheets[name].lay; }
+  setFormula(sh, ref, f) { const [r, c] = splitRef(ref); let v; try { v = this.one(this.ev(parseFormula(f), { sh, r, c, dr: 0, dc: 0 })); } catch (e) { if (!isErr(e)) throw e; v = null; } this.set(sh, ref, v === '' ? null : v); } // 이진 수식은 새로 쓰지 않고 계산값을 넣는다
+  styles() {
+    if (this._st) return this._st; const th = this.themeColors(), STD = Book.STDCOL, ci = [], F = [], L = [], B = [], nf = {}, xf = [], dxf = []; let inX = false;
+    const recs = binRecs(this.stylesBin); for (const { t, d } of recs) if (t === 475) ci.push([d[0], d[1], d[2]].map(x => x.toString(16).padStart(2, '0')).join(''));
+    const mk = (ty, ix, tn, rgb) => { let h = ty === 3 ? th[ix] : ty === 2 ? rgb.map(x => x.toString(16).padStart(2, '0')).join('') : ty === 1 ? (ci.length ? ci : STD)[ix] || '' : ''; if (!h) return ''; const k = tn > 0 ? tn / 32767 : tn / 32768; return '#' + (k ? tint(h, k) : h); }, color = q => { const a = q.u8() >> 1, ix = q.u8(), tn = q.i16(), rgb = [q.u8(), q.u8(), q.u8()]; q.p++; return mk(a, ix, tn, rgb); };
+    const W = ['', '1px solid', '2px solid', '1px dashed', '1px dotted', '3px solid', '3px double', '1px dotted', '2px dashed', '1px dashed', '2px dashed', '1px dashed', '2px dashed', '2px dashed'], AH = ['', 'left', 'center', 'right', 'fill', 'justify', 'centerContinuous', 'distributed'], AV = ['top', 'center', 'bottom', 'justify', 'distributed'];
+    for (const { t, d } of recs) {
+      const q = new Rd(d);
+      if (t === 44) nf[q.u16()] = q.str(); else if (t === 43) { const sz = q.u16() / 20, g = q.u16(), w = q.u16(); q.p = 12; F.push({ b: w >= 600, i: !!(g & 2), st: !!(g & 8), sz, col: color(q) }); } else if (t === 45) { const p = q.u32(), fg = color(q); L.push(p && p !== 40 ? fg : ''); } else if (t === 46) { q.u8(); const o = {}; for (const s of ['top', 'bottom', 'left', 'right']) { const g = q.u16(), c = color(q); o[s] = g ? `${W[g] || '1px solid'} ${c || '#000'}` : ''; } B.push(o); }
+      else if (t === 617) inX = true; else if (t === 618) inX = false; else if (t === 47 && inX) { q.u16(); const id = q.u16(), f = q.u16(), l = q.u16(), b = q.u16(); q.u8(); const ind = q.u8(), a = q.u16(); xf.push({ font: F[f] || {}, fill: L[l] || '', bd: B[b] || {}, fmt: id, h: AH[a & 7] || null, v: AV[(a >> 3) & 7] || null, wrap: !!(a & 64), ind }); }
+      else if (t === 507) { q.u16(); const n = q.u16(), o = { fill: '', font: null }; let fg = '', bg = ''; for (let i = 0; i < n; i++) { const p = q.p, ty = q.u16(), cb = q.u16(); if ([1, 2, 5].includes(ty)) { const c = color(q); if (ty === 1) fg = c; else if (ty === 2) bg = c; else (o.font = o.font || {}).col = c; } else if (ty === 25) (o.font = o.font || {}).b = q.u16() >= 600; q.p = p + cb; } o.fill = bg || fg; dxf.push(o); }
+    }
+    for (const x of xf) x.fmt = nf[x.fmt] || Book.BUILTIN[x.fmt] || 'General'; return this._st = { xf, dxf };
+  }
+  async save() {
+    const zip = this.zip.slice(), same = (a, b) => typeof a === 'number' && typeof b === 'number' ? Math.abs(a - b) <= 1e-12 * Math.max(1, Math.abs(a)) : isErr(a) && isErr(b) ? a.c === b.c : (a ?? '') === (b ?? ''), errNo = e => +(Object.keys(BERR).find(k => BERR[k] === e.c) || 42);
+    const plain = c => { const hd = [le(c.c - 1, 4), le(c.s, 3), le(0, 1)], v = c.v; if (v == null) return binRec(1, joinU8(hd)); if (typeof v === 'number') return binRec(5, joinU8([...hd, leF(v)])); if (typeof v === 'boolean') return binRec(4, joinU8([...hd, le(+v, 1)])); if (isErr(v)) return binRec(3, joinU8([...hd, le(errNo(v), 1)])); return this.sstIdx.has(v) ? binRec(7, joinU8([...hd, le(this.sstIdx.get(v), 4)])) : binRec(6, joinU8([...hd, leS(v)])); };
+    for (const name of this.order) {
+      const S0 = this.sheets[name], ed = this.edits.get(name) || new Set(), out = S0.recs.map(x => x.raw), ins = new Map(); let hit = false;
+      for (const [ref, c] of S0.cells) {
+        if (c.rec == null) continue; const d = S0.recs[c.rec].d;
+        if (ed.has(ref)) { out[c.rec] = plain(c); hit = true; } else if (c.f) { const v = this.at(name, c.r, c.c); if (same(v, c.cache)) continue; hit = true; const hd = d.subarray(0, 8), tail = d.subarray(c.tail); out[c.rec] = typeof v === 'number' ? binRec(9, joinU8([hd, leF(v), tail])) : typeof v === 'boolean' ? binRec(10, joinU8([hd, le(+v, 1), tail])) : isErr(v) ? binRec(11, joinU8([hd, le(errNo(v), 1), tail])) : binRec(8, joinU8([hd, leS(String(v ?? '')), tail])); }
+      }
+      const add = [...ed].map(ref => S0.cells.get(ref)).filter(c => c.rec == null && c.v != null).sort((a, b) => a.r - b.r || a.c - b.c);
+      if (add.length) { // 원본에 없던 칸: 줄 안의 알맞은 자리에 끼우고, 없는 줄은 새로 만든다
+        hit = true; const hdr = {}; S0.recs.forEach((x, i) => { if (x.t === 0) hdr[new Rd(x.d).u32() + 1] = i; }); const put = (i, u) => ins.has(i) ? ins.get(i).push(u) : ins.set(i, [u]), rs = [...new Set(add.map(c => c.r))], isCell = t => (t >= 1 && t <= 11) || [49, 50, 62, 426, 427, 428].includes(t);
+        for (const r of rs) { const mine = add.filter(c => c.r === r), all = [...S0.cells.values()].filter(c => c.r === r && (c.rec != null || c.v != null)).map(c => c.c), sp = joinU8([le(1, 4), le(Math.min(...all) - 1, 4), le(Math.max(...all) - 1, 4)]);
+          if (hdr[r] != null) { const h = hdr[r]; out[h] = binRec(0, joinU8([S0.recs[h].d.subarray(0, 13), sp])); for (const c of mine) { let i = h, after = h; while (S0.recs[i + 1] && isCell(S0.recs[i + 1].t)) { i++; const t = S0.recs[i].t; if (t >= 1 && t <= 11 && new Rd(S0.recs[i].d).u32() + 1 > c.c) break; after = i; } put(after, plain(c)); } }
+          else { const nx = Object.keys(hdr).map(Number).filter(x => x > r).sort((a, b) => a - b)[0]; let i = nx ? hdr[nx] - 1 : S0.recs.findIndex(x => x.t === 146) - 1; if (nx) while ([37, 38, 1024].includes(S0.recs[i].t)) i--; else if (S0.recs[i].t === 37) i--; put(i, joinU8([binRec(0, joinU8([le(r - 1, 4), le(0, 4), le(Math.round(S0.lay.dh * 20), 2), le(0, 3), sp])), ...mine.map(plain)])); } }
+        const w = S0.recs.findIndex(x => x.t === 148); if (w >= 0) { const q = new Rd(S0.recs[w].d), a = q.u32(), b = q.u32(), c = q.u32(), e = q.u32(); out[w] = binRec(148, joinU8([le(a, 4), le(Math.max(b, S0.maxR - 1), 4), le(c, 4), le(Math.max(e, S0.maxC - 1), 4)])); }
+      }
+      if (hit) await zipSet(zip, S0.path, joinU8(out.flatMap((u, i) => ins.has(i) ? [u, ...ins.get(i)] : [u])));
+    }
+    const wb = binRecs(await zipBytes(zip, 'xl/workbook.bin')); let ch = false; const wo = wb.map(x => { if (x.t !== 157 || x.d.length < 26 || x.d[24] & 1) return x.raw; ch = true; const d = x.d.slice(); d[24] |= 1; return binRec(157, d); }); if (ch) await zipSet(zip, 'xl/workbook.bin', joinU8(wo));
+    await this.dropCalcChain(zip); return zipSave(zip, 'application/vnd.ms-excel.sheet.binary.macroEnabled.12');
+  }
 }
 
 // ───────────── 근태현황 · 연차사용대장 ─────────────
@@ -1233,7 +1361,7 @@ async function syncLeaves(isos) {
 }
 
 // ── 파일 올리기: 종류는 내용으로 구분
-function pickBooks() { if (!ghReady()) return openGithubHelp(); const i = document.createElement('input'); i.type = 'file'; i.accept = '.xlsx'; i.multiple = true; i.id = 'bkFile'; i.hidden = true; document.body.append(i); i.onchange = () => { const f = [...i.files]; i.remove(); if (f.length) takeFiles(f); }; i.oncancel = () => i.remove(); i.click(); }
+function pickBooks() { if (!ghReady()) return openGithubHelp(); const i = document.createElement('input'); i.type = 'file'; i.accept = '.xlsx,.xlsb,.xlsm'; i.multiple = true; i.id = 'bkFile'; i.hidden = true; document.body.append(i); i.onchange = () => { const f = [...i.files]; i.remove(); if (f.length) takeFiles(f); }; i.oncancel = () => i.remove(); i.click(); }
 async function takeFiles(files) { const got = [], bad = []; toast('파일을 읽는 중입니다…'); for (const f of files) { try { got.push(await readUpload(f)); } catch (e) { console.error(e); bad.push(`${f.name}: ${e.message}`); } } await applyUploads(got, bad); }
 const ul = (a, n = 12) => `<ul>${a.slice(0, n).map(x => `<li>${esc(x)}</li>`).join('')}${a.length > n ? `<li>외 ${a.length - n}건</li>` : ''}</ul>`;
 async function applyUploads(got, bad) {
@@ -1275,7 +1403,7 @@ function pasteRaw() {
 function booksPanel() { // 근태 페이지 맨 위
   if (!canSeeBooks()) return ''; const ms = attMonths(), ys = leaveYears(), d = S.data;
   return `<section class="section calc bkpanel" id="sec-books"><h2>월 근태현황 · 연차사용대장</h2>
-    ${canEdit() ? `<div class="dropzone" id="bkDrop"><p><b>세콤 근태 파일을 여기에 놓으세요</b><br>월 근태현황을 채우고, 휴가는 연차사용대장에도 함께 넣습니다.</p><p><button class="btn primary" id="bkPick">파일 선택</button> <button class="btn" id="bkPaste">표 붙여넣기</button></p><p class="fine">처음에는 월 근태 파일(여러 달을 한 번에 선택 가능)과 연차사용대장을 올려 양식을 등록하세요. 파일 종류는 자동으로 구분합니다.</p></div>` : ''}
+    ${canEdit() ? `<div class="dropzone" id="bkDrop"><p><b>세콤 근태 파일을 여기에 놓으세요</b><br>월 근태현황을 채우고, 휴가는 연차사용대장에도 함께 넣습니다.</p><p><button class="btn primary" id="bkPick">파일 선택</button> <button class="btn" id="bkPaste">표 붙여넣기</button></p><p class="fine">처음에는 월 근태 파일(여러 달을 한 번에 선택 가능)과 연차사용대장을 올려 양식을 등록하세요. 파일 종류는 자동으로 구분합니다. .xlsx와 .xlsb 모두 됩니다.</p></div>` : ''}
     <h3 class="calc-h">월 근태현황</h3>${ms.length ? `<div class="tiles">${ms.map(m => { const n = Object.keys(((d.att || {}).raw || {})[m] || {}).length, t = ((d.books || {}).att || {})[m]; return `<a class="tile" href="#/att/${m}"><b>${ymLabel(m)}</b><small>${t ? (n ? `세콤 자료 ${n}일` : '자료 없음') : `<span class="bad">근태 파일 필요 · 자료 ${n}일 보관 중</span>`}</small></a>`; }).join('')}</div>` : '<p class="muted">등록된 달이 없습니다.</p>'}
     <h3 class="calc-h">연차사용대장</h3>${ys.length ? `<div class="tiles">${ys.map(y => `<a class="tile" href="#/ledger/${y}"><b>${y}년</b><small>${((d.books || {}).leave || {})[y] ? `휴가 기록 ${(d.leaves || []).filter(e => e.dates[0].startsWith(y)).reduce((a, e) => a + e.dates.length, 0)}일` : '<span class="bad">대장 파일 필요</span>'}</small></a>`).join('')}</div>` : '<p class="muted">등록된 대장이 없습니다.</p>'}</section>`;
 }
@@ -1293,19 +1421,20 @@ async function bookPage(title, load, keep) { // 불러오는 동안 화면이 �
 }
 const warnBar = () => canEdit() && !ghReady() ? '<div class="warn-banner">GitHub 연결 전이라 바꾼 내용이 저장되지 않습니다. 설정에서 토큰을 먼저 등록해 주세요.</div>' : '';
 async function saveBook(b, name, btn) { const t = btn.textContent; btn.disabled = true; btn.textContent = '만드는 중…'; try { const blob = await b.save(), a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); toast('엑셀을 내려받았습니다.'); } catch (e) { console.error(e); toast('엑셀 만들기 실패: ' + e.message, true); } finally { btn.disabled = false; btn.textContent = t; } }
+const unsupNote = (b, sh) => { const u = [...(b.unsup || [])].filter(x => x.startsWith(sh + '!')); return u.length ? `<p class="fine bad">웹에서 계산하지 못하는 수식 ${u.length}칸은 엑셀에 저장돼 있던 값으로 보입니다 (${esc(u.slice(0, 5).map(x => x.split('!').pop()).join(', '))}${u.length > 5 ? ' 등' : ''}). 내려받아 엑셀에서 열면 다시 계산됩니다.</p>` : ''; };
 const freezeCol = () => innerWidth > 860;
 
 function renderAtt(ym, tab, keep) {
   if (!canSeeBooks()) return denyBooks(); const title = `${ymLabel(ym)} 근태현황`, d = S.data, t = ((d.books || {}).att || {})[ym], ms = attMonths();
   const nav = `<nav class="toc lgtabs">${ms.map(m => `<a href="#/att/${m}" class="${m === ym ? 'on' : ''}">${ymLabel(m)}</a>`).join('')}</nav>`;
-  if (!t) { const days = Object.keys(((d.att || {}).raw || {})[ym] || {}).sort(); $('#view').innerHTML = `<div class="wrap"><div class="crumbs"><a href="#/">홈</a> / <a href="#/s/attendance">근태</a></div><div class="page-head"><h1>${title}${bookBtns('')}</h1></div>${nav}<section class="section"><h2>${ymLabel(ym)} 근태 파일이 필요합니다</h2><div class="md"><p>${days.length ? `세콤 자료 ${days.map(x => +x + '일').join(', ')}은 보관되어 있습니다. ` : ''}${ymLabel(ym)} 근태 엑셀(.xlsx)을 올리면 그 달의 휴일과 서식에 맞춰 바로 채웁니다.</p></div></section></div>`; if ($('#bkPick')) $('#bkPick').onclick = pickBooks; return; }
+  if (!t) { const days = Object.keys(((d.att || {}).raw || {})[ym] || {}).sort(); $('#view').innerHTML = `<div class="wrap"><div class="crumbs"><a href="#/">홈</a> / <a href="#/s/attendance">근태</a></div><div class="page-head"><h1>${title}${bookBtns('')}</h1></div>${nav}<section class="section"><h2>${ymLabel(ym)} 근태 파일이 필요합니다</h2><div class="md"><p>${days.length ? `세콤 자료 ${days.map(x => +x + '일').join(', ')}은 보관되어 있습니다. ` : ''}${ymLabel(ym)} 근태 엑셀(.xlsx, .xlsb)을 올리면 그 달의 휴일과 서식에 맞춰 바로 채웁니다.</p></div></section></div>`; if ($('#bkPick')) $('#bkPick').onclick = pickBooks; return; }
   return bookPage(title, async () => {
     const X = await buildAtt(ym), { b, A, info, checks, raw } = X, days = Array.from({ length: A.last }, (_, i) => p2(i + 1)), tabs = [A.s3, A.s2, A.s1], cur = days.includes(tab) ? tab : tabs[+tab] || A.s3, ti = tabs.indexOf(cur);
     const opt = cur === A.s3 ? { fx: freezeCol() ? 3 : 0, fy: 0, cell: (ref, r, c, v) => { const o = info[ref]; if (!o) return null; const isSt = A.staff.some(p => p.row === r); return { click: canEdit(), cls: `${isSt ? (o.src === 'fix' ? 'mfix' : '') : o.fixH ? 'mfix' : o.est ? 'mest' : ''} ${isSt && o.warn.some(w => w[0] === 'none' || w[0] === 'diff') ? 'mwarn' : ''}`, label: `${o.name} ${mdw(o.iso)} ${isSt ? '상태' : '총 근무'} ${fmtValue(v, '[h]:mm').text || '비어 있음'}`, tip: o.warn.map(w => w[1]).join('\n') }; } } : cur === A.s2 ? { fx: freezeCol() ? 6 : 0, fy: 5 } : { fy: ti < 0 ? 1 : 0 };
     const CK = [['none', '출퇴근 기록 없음', '8시간으로 보정했습니다. 휴가 누락이나 외근이 아닌지 확인하고, 다르면 칸을 눌러 고치세요.'], ['diff', '세콤과 연차대장이 다름', '연차대장(또는 직접 고친 값)을 따랐습니다. 어느 쪽이 맞는지 확인하세요.'], ['over', '주 48시간 이상', '52시간에 가까운 직원입니다. 보정한 시간도 포함됩니다.'], ['sched', '처음 보는 근무스케줄', '표시한 상태로 넣었습니다. 다르면 칸을 눌러 고치세요.'], ['off', '휴일 출근', '엑셀 양식에서 휴일인 칸이라 근태현황에는 넣지 않았습니다. 날짜 시트에는 있습니다.'], ['miss', '출근·퇴근 한쪽 누락', '8시간(반차는 4시간)으로 보정했습니다. 분홍색 칸입니다.']], cnt = CK.reduce((a, [k]) => a + checks[k].length, 0), nd = Object.keys(raw).length;
     return { html: `<div class="page-head"><h1>${title}${bookBtns('<button class="btn small primary" id="bkDown">⬇ 엑셀 내려받기</button>')}</h1><p class="summary">${nd ? `세콤 자료 ${nd}일 반영 (${+Object.keys(raw).sort()[0]}일 ~ ${+Object.keys(raw).sort().pop()}일)` : '세콤 자료가 아직 없습니다. 파일을 올리면 채워집니다.'} · <a href="#/ledger/${A.y}">${A.y}년 연차사용대장</a></p></div>${warnBar()}${nav}
       <nav class="toc lgtabs sub">${tabs.map((n, i) => `<a href="#/att/${ym}/${i}" class="${n === cur ? 'on' : ''}">${esc(n)}</a>`).join('')}<label class="daysel">날짜 시트 <select id="daySel"><option value="">선택</option>${days.map(x => `<option value="${x}" ${x === cur ? 'selected' : ''}>${+x}일${raw[x] ? '' : ' (비어 있음)'}</option>`).join('')}</select></label></nav>
-      <div class="xlwrap" tabindex="0" role="region" aria-label="${esc(cur)} 표">${b.html(cur, opt)}</div>
+      <div class="xlwrap" tabindex="0" role="region" aria-label="${esc(cur)} 표">${b.html(cur, opt)}</div>${unsupNote(b, cur)}
       ${cur === A.s3 ? `<p class="fine lgkey"><span class="k mest"></span>8시간·4시간으로 보정 <span class="k mfix"></span>직접 고침 <span class="k mwarn"></span>확인 필요${canEdit() ? ' · 상태나 총 근무 칸을 누르면 고칠 수 있습니다' : ''}</p>` : ''}
       <section class="section"><h2>확인할 것 <span class="fine">${cnt}건</span></h2>${cnt ? CK.filter(([k]) => checks[k].length).map(([k, h, n]) => `<details class="chk" ${k === 'miss' ? '' : 'open'}><summary><b>${h}</b> ${checks[k].length}건</summary><p class="fine">${n}</p><div class="md"><ul>${checks[k].map(x => `<li>${esc(x)}</li>`).join('')}</ul></div></details>`).join('') : '<p class="muted">확인할 항목이 없습니다.</p>'}</section>`,
     wire: () => { $('#bkDown').onclick = e => saveBook(b, t.name, e.currentTarget); $('#daySel').onchange = e => { if (e.target.value) location.hash = `#/att/${ym}/${e.target.value}`; }; $$('.xl [data-ref]').forEach(x => x.onclick = () => dayModal(info[x.dataset.ref], ym, tab)); } };
@@ -1329,14 +1458,14 @@ function dayModal(o, ym, tab) {
 function renderLedger(year, tab, keep) {
   if (!canSeeBooks()) return denyBooks(); const ys = leaveYears(); year = year || ys[ys.length - 1] || '2027'; const t = ((S.data.books || {}).leave || {})[year], title = `${year}년 연차사용대장`, m = Math.min(12, Math.max(0, parseInt(tab, 10) || 0));
   const es = (S.data.leaves || []).filter(e => e.dates[0].startsWith(year));
-  if (!t) { $('#view').innerHTML = `<div class="wrap"><div class="crumbs"><a href="#/">홈</a> / <a href="#/s/attendance">근태</a></div><div class="page-head"><h1>${title}${bookBtns('')}</h1></div><section class="section"><h2>${year}년 연차사용대장 파일이 필요합니다</h2><div class="md"><p>${es.length ? `휴가 기록 ${es.length}건은 보관되어 있습니다. ` : ''}${year}년 대장 엑셀(.xlsx)을 올리면 바로 채웁니다.</p></div></section></div>`; if ($('#bkPick')) $('#bkPick').onclick = pickBooks; return; }
+  if (!t) { $('#view').innerHTML = `<div class="wrap"><div class="crumbs"><a href="#/">홈</a> / <a href="#/s/attendance">근태</a></div><div class="page-head"><h1>${title}${bookBtns('')}</h1></div><section class="section"><h2>${year}년 연차사용대장 파일이 필요합니다</h2><div class="md"><p>${es.length ? `휴가 기록 ${es.length}건은 보관되어 있습니다. ` : ''}${year}년 대장 엑셀(.xlsx, .xlsb)을 올리면 바로 채웁니다.</p></div></section></div>`; if ($('#bkPick')) $('#bkPick').onclick = pickBooks; return; }
   return bookPage(title, async () => {
     const { b, A, info, orphan, left } = await buildLeave(year), cur = m ? `${m}월` : A.s1, list = es.filter(e => !m || e.dates.some(d => +d.slice(5, 7) === m)).sort((x, y) => x.dates[0] < y.dates[0] ? 1 : x.dates[0] > y.dates[0] ? -1 : 0), SRC = { att: '근태', excel: '엑셀', manual: '직접 등록' };
     const opt = m ? { fx: freezeCol() ? 3 : 0, fy: 5, cell: (ref, r, c, v) => { const o = info[cur + '!' + ref]; return o ? { click: canEdit() || !!o.e, label: `${o.name} ${mdw(o.iso)} ${v || '비어 있음'}`, tip: holidayOf(o.iso) } : null; } } : freezeCol() ? {} : { fx: 0 };
     return { html: `<div class="page-head"><h1>${title}${bookBtns(`${canEdit() ? '<button class="btn small" id="lgAdd">+ 휴가 등록</button>' : ''}<button class="btn small primary" id="bkDown">⬇ 엑셀 내려받기</button>`)}</h1><p class="summary">근태현황의 휴가가 자동으로 들어옵니다. 근태에 없는 휴가나 사진실장 휴가는 직접 등록하세요.</p></div>${warnBar()}
       ${orphan.length ? `<div class="warn-banner">대장에 이름이 없어 표와 엑셀에 들어가지 못한 직원: ${esc(orphan.join(', '))}</div>` : ''}${HOLIDAYS[year] ? '' : `<div class="warn-banner">${year}년 공휴일 정보가 없어, 직접 등록할 때 주말만 제외합니다.</div>`}
       ${ys.length > 1 ? `<nav class="toc lgtabs">${ys.map(y => `<a href="#/ledger/${y}" class="${y === year ? 'on' : ''}">${y}년</a>`).join('')}</nav>` : ''}<nav class="toc lgtabs sub"><a href="#/ledger/${year}" class="${m ? '' : 'on'}">연차사용내역</a>${Array.from({ length: 12 }, (_, i) => `<a href="#/ledger/${year}/${i + 1}" class="${m === i + 1 ? 'on' : ''}">${i + 1}월</a>`).join('')}</nav>
-      <div class="xlwrap" tabindex="0" role="region" aria-label="${cur} 표">${b.html(cur, opt)}</div>${m && canEdit() ? '<p class="fine">빈 칸을 누르면 등록하고, 휴가를 누르면 내용을 보거나 지울 수 있습니다.</p>' : ''}
+      <div class="xlwrap" tabindex="0" role="region" aria-label="${cur} 표">${b.html(cur, opt)}</div>${unsupNote(b, cur)}${m && canEdit() ? '<p class="fine">빈 칸을 누르면 등록하고, 휴가를 누르면 내용을 보거나 지울 수 있습니다.</p>' : ''}
       <section class="section"><h2>${m ? m + '월 ' : ''}휴가 기록 <span class="fine">${list.length}건</span></h2>${list.length ? `<div class="tbl md"><table><thead><tr><th>직원</th><th>종류</th><th>날짜</th><th>들어온 곳</th><th>문서번호</th><th>메모</th></tr></thead><tbody>${list.map(e => `<tr><td><b>${esc(e.name)}</b></td><td>${esc(e.type)}</td><td>${esc(shortDates(e.dates))}</td><td>${SRC[e.src] || ''}</td><td>${esc(e.doc || '')}</td><td>${esc(e.note || '')}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">기록된 휴가가 없습니다.</p>'}</section>`,
     wire: () => { const redo = () => renderLedger(year, tab, true); $('#bkDown').onclick = e => saveBook(b, t.name, e.currentTarget); if ($('#lgAdd')) $('#lgAdd').onclick = () => entryModal({}, year, A, left, redo); $$('.xl [data-ref]').forEach(x => x.onclick = () => { const o = info[cur + '!' + x.dataset.ref]; o.e ? entryInfo(o.e, o.iso, redo) : entryModal({ name: o.name, from: o.iso, to: o.iso }, year, A, left, redo); }); } };
   }, keep);
