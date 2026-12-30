@@ -837,6 +837,7 @@ function zipSave(list, mime = 'application/vnd.openxmlformats-officedocument.spr
   return new Blob([...parts, ...cds, new Uint8Array(e.buffer)], { type: mime });
 }
 
+const quoteName = s => `'${s.replace(/'/g, "''")}'!`;
 const colNum = c => { let a = 0; for (const x of c) a = a * 26 + x.charCodeAt(0) - 64; return a; };
 const colName = n => { let s = ''; while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = (n - 1 - r) / 26; } return s; };
 const splitRef = ref => { const m = ref.match(/^([A-Z]+)(\d+)$/); return [+m[2], colNum(m[1])]; };
@@ -898,7 +899,7 @@ class Book {
     const st = await zipText(b.zip, 'xl/sharedStrings.xml');
     b.sst = st ? [...P(st).getElementsByTagName('si')].map(si => [...si.getElementsByTagName('t')].filter(t => t.parentNode.nodeName !== 'rPh').map(t => t.textContent).join('')) : [];
     b.sstIdx = new Map(); b.sst.forEach((s, i) => b.sstIdx.has(s) || b.sstIdx.set(s, i));
-    for (const s of P(wbt).getElementsByTagName('sheet')) { const path = 'xl/' + rel[s.getAttribute('r:id')], xml = await zipText(b.zip, path); if (!xml || !/<sheetData/.test(xml)) continue; const name = s.getAttribute('name'); b.sheets[name] = { name, path, xml, ...b.parseCells(xml) }; b.order.push(name); }
+    for (const s of P(wbt).getElementsByTagName('sheet')) { const path = 'xl/' + rel[s.getAttribute('r:id')], xml = await zipText(b.zip, path); if (!xml || !/<sheetData/.test(xml)) continue; const name = s.getAttribute('name'); b.allNames = b.allNames || [...P(wbt).getElementsByTagName('sheet')].map(q => q.getAttribute('name')); b.sheets[name] = { name, path, xml, ...b.parseCells(xml) }; b.order.push(name); }
     b.stylesXml = await zipText(b.zip, 'xl/styles.xml'); b.themeXml = await zipText(b.zip, 'xl/theme/theme1.xml');
     return b;
   }
@@ -987,7 +988,9 @@ class Book {
     throw new Error('지원하지 않는 함수: ' + n.f);
   }
   // ── 저장: 바꾼 칸과 계산 결과가 달라진 칸만 고친다
-  async save() {
+  get mime() { return undefined; }
+  async save() { return zipSave(await this.parts(), this.mime); }
+  async parts() {
     const zip = this.zip.slice(), body = (ref, cell, a) => {
       a = a.replace(/ t="[^"]*"/, '').replace(/\s+$/, ''); const v = cell.f ? this.val(cell.sh, ref) : cell.v; let t = '', inner = '';
       if (v != null) { if (typeof v === 'number') inner = `<v>${v}</v>`; else if (typeof v === 'boolean') { t = ' t="b"'; inner = `<v>${+v}</v>`; } else if (isErr(v)) { t = ' t="e"'; inner = `<v>${toXml(v.c)}</v>`; } else if (cell.f) { t = ' t="str"'; inner = `<v>${toXml(v)}</v>`; } else if (this.sstIdx.has(v)) { t = ' t="s"'; inner = `<v>${this.sstIdx.get(v)}</v>`; } else { t = ' t="inlineStr"'; inner = `<is><t xml:space="preserve">${toXml(v)}</t></is>`; } }
@@ -1005,8 +1008,27 @@ class Book {
       if (add.length) { hit = true; xml = this.addCells(xml, S0, add, body); }
       if (hit) await zipSet(zip, S0.path, xml);
     }
-    let wb = await zipText(zip, 'xl/workbook.xml'); if (!/fullCalcOnLoad/.test(wb)) { wb = /<calcPr[^>]*\/>/.test(wb) ? wb.replace(/<calcPr([^>]*?)\/>/, '<calcPr$1 fullCalcOnLoad="1"/>') : wb.replace(/<\/workbook>/, '<calcPr fullCalcOnLoad="1"/></workbook>'); await zipSet(zip, 'xl/workbook.xml', wb); }
-    await this.dropCalcChain(zip); return zipSave(zip);
+    let wb = await zipText(zip, 'xl/workbook.xml'); if (!this.report && !/fullCalcOnLoad/.test(wb)) { wb = /<calcPr[^>]*\/>/.test(wb) ? wb.replace(/<calcPr([^>]*?)\/>/, '<calcPr$1 fullCalcOnLoad="1"/>') : wb.replace(/<\/workbook>/, '<calcPr fullCalcOnLoad="1"/></workbook>'); await zipSet(zip, 'xl/workbook.xml', wb); }
+    await this.dropCalcChain(zip); return zip;
+  }
+  // 보고용: 고른 시트만 남기고 수식은 값으로 바꾼다. 뺀 시트에만 있던 글자, 내 저장 위치, 추가 기능 창 정보도 함께 지운다
+  async saveReport(keep) {
+    this.report = true; const vals = []; for (const n of keep) for (const [ref, c] of this.sheets[n].cells) if (c.f) { const v = this.at(n, c.r, c.c); vals.push([n, ref, c, v === '' ? null : v]); }
+    for (const [n, ref, c, v] of vals) { c.v = v; c.f = null; if (!this.edits.has(n)) this.edits.set(n, new Set()); this.edits.get(n).add(ref); } this.memo.clear(); this.dropped = true;
+    const zip = await this.parts(), del = n => { const i = zip.findIndex(f => f.name === n); if (i >= 0) zip.splice(i, 1); }, relOf = p => p.replace(/([^/]+)$/, '_rels/$1.rels'), targets = async p => [...((await zipText(zip, relOf(p))) || '').matchAll(/Target="([^"]+)"/g)].map(m => { const a = p.split('/').slice(0, -1); for (const s of m[1].split('/')) s === '..' ? a.pop() : s !== '.' && a.push(s); return a.join('/'); });
+    const used = new Set(), gone = []; for (const n of keep) for (const t of await targets(this.sheets[n].path)) used.add(t); for (const n of this.order) if (!keep.includes(n)) { const p = this.sheets[n].path; gone.push(p, relOf(p), ...(await targets(p)).filter(t => !used.has(t))); }
+    zip.forEach(f => /^xl\/webextensions\//.test(f.name) && gone.push(f.name)); gone.forEach(del);
+    let ct = await zipText(zip, '[Content_Types].xml'); ct = ct.replace(/<Override[^>]*PartName="\/([^"]+)"[^>]*\/>/g, (m, p) => gone.includes(p) ? '' : m); await zipSet(zip, '[Content_Types].xml', ct);
+    const wr = zip.find(f => /^xl\/_rels\/workbook\.(xml|bin)\.rels$/.test(f.name)).name; await zipSet(zip, wr, (await zipText(zip, wr)).replace(/<Relationship [^>]*Target="([^"]+)"[^>]*\/>/g, (m, t) => gone.includes('xl/' + t.replace(/^\/xl\//, '')) ? '' : m));
+    await zipSet(zip, '_rels/.rels', (await zipText(zip, '_rels/.rels')).replace(/<Relationship [^>]*webextension[^>]*\/>/g, '')); const app = await zipText(zip, 'docProps/app.xml'); if (app) await zipSet(zip, 'docProps/app.xml', app.replace(/<HeadingPairs>[\s\S]*?<\/HeadingPairs>/, '').replace(/<TitlesOfParts>[\s\S]*?<\/TitlesOfParts>/, ''));
+    await this.trimBook(zip, keep); return zipSave(zip, this.mime);
+  }
+  async trimBook(zip, keep) {
+    const all = this.allNames || this.order, map = i => keep.indexOf(all[i]); let wb = await zipText(zip, 'xl/workbook.xml');
+    wb = wb.replace(/<sheet [^>]*name="([^"]*)"[^>]*\/>/g, (m, n) => keep.includes(unxml(n)) ? m : '').replace(/ activeTab="\d+"/, '').replace(/ firstSheet="\d+"/, '').replace(/<mc:AlternateContent[^>]*>(?:(?!<\/mc:AlternateContent>)[\s\S])*absPath[\s\S]*?<\/mc:AlternateContent>/, '').replace(/<definedName ([^>]*)>([\s\S]*?)<\/definedName>/g, (m, a, f) => { const l = (a.match(/localSheetId="(\d+)"/) || [])[1], g = unxml(f); if ((l != null && map(+l) < 0) || all.some(n => !keep.includes(n) && (g.includes(quoteName(n)) || g.includes(n + '!')))) return ''; return l == null ? m : m.replace(/localSheetId="\d+"/, `localSheetId="${map(+l)}"`); }).replace(/<definedNames>\s*<\/definedNames>/, '');
+    await zipSet(zip, 'xl/workbook.xml', wb); const use = new Set();
+    for (const [i, n] of keep.entries()) { const p = this.sheets[n].path; let x = await zipText(zip, p); x = x.replace(/<sheetView( [^>]*)>/, (m, a) => `<sheetView${i ? '' : ' tabSelected="1"'}${a.replace(/ tabSelected="[^"]*"/, '')}>`); await zipSet(zip, p, x); for (const m of x.matchAll(/<c [^>]*t="s"[^>]*>\s*<v>(\d+)<\/v>/g)) use.add(+m[1]); }
+    const st = await zipText(zip, 'xl/sharedStrings.xml'); if (st) { let k = 0; await zipSet(zip, 'xl/sharedStrings.xml', st.replace(/<si\/>|<si>[\s\S]*?<\/si>/g, m => use.has(k++) ? m : '<si><t></t></si>')); }
   }
   async dropCalcChain(zip) {
     if (this.dropped) { // 수식 칸이 값으로 바뀌면 계산 순서 목록은 엑셀이 다시 만들게 한다
@@ -1125,7 +1147,6 @@ function binRecs(u) { const out = []; let p = 0; while (p < u.length) { const at
 function binRec(t, d) { const h = t < 128 ? [t] : [(t & 127) | 128, t >> 7]; let n = d.length; do { const b = n & 127; n >>= 7; h.push(n ? b | 128 : b); } while (n); const o = new Uint8Array(h.length + d.length); o.set(h); o.set(d, h.length); return o; }
 const joinU8 = a => { const o = new Uint8Array(a.reduce((s, x) => s + x.length, 0)); let p = 0; for (const x of a) { o.set(x, p); p += x.length; } return o; };
 const le = (n, b) => { const o = new Uint8Array(b); for (let i = 0; i < b; i++) o[i] = (n >>> (8 * i)) & 255; return o; }, leF = v => new Uint8Array(new Float64Array([v]).buffer), leS = s => { const o = new Uint8Array(4 + s.length * 2); o.set(le(s.length, 4)); for (let i = 0; i < s.length; i++) { o[4 + i * 2] = s.charCodeAt(i) & 255; o[5 + i * 2] = s.charCodeAt(i) >> 8; } return o; };
-const quoteSheet = s => `'${s.replace(/'/g, "''")}'!`;
 class BinBook extends Book {
   static async openBin(zip) {
     const b = new BinBook(); b.bin = true; b.zip = zip; b.sheets = {}; b.order = []; b.edits = new Map(); b.memo = new Map();
@@ -1160,7 +1181,7 @@ class BinBook extends Book {
     cf.sort((a, b) => a.pr - b.pr); Object.assign(S0, { cells, maxR, maxC, rows0, lay: { cols, rows, merges, cf, dw, dh, fx, fy } });
   }
   fml(d, at, n, r, c) { try { return this.ptg(d, at, n, r, c); } catch (e) { return 'UNSUPPORTED()'; } } // 해석하지 못하면 저장된 값을 쓴다
-  xtiName(i) { const x = this.xti[i]; if (!x || !['self', 'same'].includes(this.sup[x[0]]) || x[1] !== x[2] || x[1] < 0) throw new Error('외부 참조'); return quoteSheet(this.tabs[x[1]]); }
+  xtiName(i) { const x = this.xti[i]; if (!x || !['self', 'same'].includes(this.sup[x[0]]) || x[1] !== x[2] || x[1] < 0) throw new Error('외부 참조'); return quoteName(this.tabs[x[1]]); }
   ptg(d, at, n, r0, c0) { // 수식 토큰(역순)을 글자 수식으로
     const q = new Rd(d, at), end = at + n, st = [], OP = { 3: '+', 4: '-', 5: '*', 6: '/', 7: '^', 8: '&', 9: '<', 10: '<=', 11: '=', 12: '>=', 13: '>', 14: '<>' }, bad = () => { throw new Error('ptg'); };
     const loc = rel => { const r = q.u32(), k = q.u16(); return [r, k, rel]; }, nm = ([r, k, rel]) => { let c = k & 0x3fff; if (rel) { if (k & 0x8000) r = (r0 - 1 + r) & 0xfffff; if (k & 0x4000) c = (c0 - 1 + c) & 0x3fff; } return [r + 1, c + 1]; };
@@ -1203,11 +1224,12 @@ class BinBook extends Book {
     const rest = t.replace(m[0], ''); if (/<Relationship /.test(rest)) await zipSet(zip, rp, rest); else zip.splice(zip.findIndex(f => f.name === rp), 1);
     const i = zip.findIndex(f => f.name === g); if (i >= 0) zip.splice(i, 1); const ct = await zipText(zip, '[Content_Types].xml'); await zipSet(zip, '[Content_Types].xml', ct.replace(new RegExp(`<Override[^>]*PartName="/${g.replace(/[.]/g, '\\.')}"[^>]*/>`), ''));
   }
-  async save() {
+  get mime() { return 'application/vnd.ms-excel.sheet.binary.macroEnabled.12'; }
+  async parts() {
     const zip = this.zip.slice(), same = (a, b) => typeof a === 'number' && typeof b === 'number' ? Math.abs(a - b) <= 1e-12 * Math.max(1, Math.abs(a)) : isErr(a) && isErr(b) ? a.c === b.c : (a ?? '') === (b ?? ''), errNo = e => +(Object.keys(BERR).find(k => BERR[k] === e.c) || 42);
     const plain = c => { const hd = [le(c.c - 1, 4), le(c.s, 3), le(0, 1)], v = c.v; if (v == null) return binRec(1, joinU8(hd)); if (typeof v === 'number') return binRec(5, joinU8([...hd, leF(v)])); if (typeof v === 'boolean') return binRec(4, joinU8([...hd, le(+v, 1)])); if (isErr(v)) return binRec(3, joinU8([...hd, le(errNo(v), 1)])); return this.sstIdx.has(v) ? binRec(7, joinU8([...hd, le(this.sstIdx.get(v), 4)])) : binRec(6, joinU8([...hd, leS(v)])); };
     for (const name of this.order) {
-      const S0 = this.sheets[name], ed = this.edits.get(name) || new Set(), out = S0.recs.map(x => x.raw), ins = new Map(); let hit = false;
+      const S0 = this.sheets[name], ed = this.edits.get(name) || new Set(), out = S0.recs.map(x => this.report && !!ed.size && (x.t === 427 || x.t === 426) ? new Uint8Array(0) : x.raw), ins = new Map(); let hit = false;
       for (const [ref, c] of S0.cells) {
         if (c.rec == null) continue; const d = S0.recs[c.rec].d;
         if (ed.has(ref)) { out[c.rec] = plain(c); hit = true; } else if (c.f) { const v = this.at(name, c.r, c.c); if (same(v, c.cache)) continue; hit = true; const hd = d.subarray(0, 8), tail = d.subarray(c.tail); out[c.rec] = typeof v === 'number' ? binRec(9, joinU8([hd, leF(v), tail])) : typeof v === 'boolean' ? binRec(10, joinU8([hd, le(+v, 1), tail])) : isErr(v) ? binRec(11, joinU8([hd, le(errNo(v), 1), tail])) : binRec(8, joinU8([hd, leS(String(v ?? '')), tail])); }
@@ -1222,8 +1244,21 @@ class BinBook extends Book {
       }
       if (hit) { await this.dropIndex(zip, S0.path); await zipSet(zip, S0.path, joinU8(out.flatMap((u, i) => ins.has(i) ? [u, ...ins.get(i)] : [u]))); }
     }
-    const wb = binRecs(await zipBytes(zip, 'xl/workbook.bin')); let ch = false; const wo = wb.map(x => { if (x.t !== 157 || x.d.length < 26 || x.d[24] & 1) return x.raw; ch = true; const d = x.d.slice(); d[24] |= 1; return binRec(157, d); }); if (ch) await zipSet(zip, 'xl/workbook.bin', joinU8(wo));
-    await this.dropCalcChain(zip); return zipSave(zip, 'application/vnd.ms-excel.sheet.binary.macroEnabled.12');
+    const wb = binRecs(await zipBytes(zip, 'xl/workbook.bin')); let ch = false; const wo = wb.map(x => { if (this.report || x.t !== 157 || x.d.length < 26 || x.d[24] & 1) return x.raw; ch = true; const d = x.d.slice(); d[24] |= 1; return binRec(157, d); }); if (ch) await zipSet(zip, 'xl/workbook.bin', joinU8(wo));
+    await this.dropCalcChain(zip); return zip;
+  }
+  async trimBook(zip, keep) {
+    const map = i => i < 0 ? i : keep.indexOf(this.tabs[i]), out = [], recs = binRecs(await zipBytes(zip, 'xl/workbook.bin')); // map: 뺀 시트를 가리키는 참조는 -1(삭제됨)
+    for (let i = 0; i < recs.length; i++) { const { t, d, raw } = recs[i];
+      if (t === 37 && recs[i + 1] && recs[i + 1].t === 2071) { while (recs[i].t !== 38) i++; continue; } // 내 컴퓨터(OneDrive) 저장 위치
+      if (t === 156) { const r = new Rd(d, 8); r.str(); if (keep.includes(r.str())) out.push(raw); continue; }
+      if (t === 158) { const c = d.slice(); c.fill(0, 20, 28); out.push(binRec(158, c)); continue; }
+      if (t === 362) { const r = new Rd(d), n = r.u32(), a = [le(n, 4)]; for (let k = 0; k < n; k++) a.push(le(r.u32(), 4), le(map(r.i32()), 4), le(map(r.i32()), 4)); out.push(binRec(362, joinU8(a))); continue; }
+      if (t === 39) { const l = new Rd(d, 5).i32(); if (l >= 0) { const k = map(l); if (k < 0) continue; const c = d.slice(); c.set(le(k, 4), 5); out.push(binRec(39, c)); continue; } }
+      out.push(raw); }
+    await zipSet(zip, 'xl/workbook.bin', joinU8(out)); const use = new Set();
+    for (const [i, n] of keep.entries()) { const p = this.sheets[n].path, rs = binRecs(await zipBytes(zip, p)); await zipSet(zip, p, joinU8(rs.map(({ t, d, raw }) => { if (t === 7) use.add(new Rd(d, 8).u32()); if (t !== 137) return raw; const c = d.slice(); c[0] = i ? c[0] & ~64 : c[0] | 64; return binRec(137, c); }))); }
+    const st = await zipBytes(zip, 'xl/sharedStrings.bin'); if (st) { let k = 0; await zipSet(zip, 'xl/sharedStrings.bin', joinU8(binRecs(st).map(x => x.t !== 19 || use.has(k++) ? x.raw : binRec(19, new Uint8Array(5))))); }
   }
 }
 
@@ -1318,9 +1353,9 @@ function keepTyped(b, A) { // 올린 근태 파일의 근태현황에 직접 적
   return { n, isos };
 }
 async function buildAtt(ym) { // 원본 양식 + 세콤 자료 + 고친 값 → 완성된 월 근태 파일
-  const t = S.data.books.att[ym], b = await Book.open(await tplBytes(t.id)), A = attShape(b), raw = ((S.data.att || {}).raw || {})[ym] || {}, exp = leaveMap(e => e.src !== 'att'), info = {}, checks = { none: [], miss: [], diff: [], sched: [], off: [], over: [], stale: [] }, etc = etcMap();
+  const t = S.data.books.att[ym], b = await Book.open(await tplBytes(t.id)), A = attShape(b), raw = ((S.data.att || {}).raw || {})[ym] || {}, exp = leaveMap(e => e.src !== 'att'), info = {}, checks = { none: [], miss: [], diff: [], sched: [], off: [], over: [], stale: [] }, etc = etcMap(), noRaw = [];
   for (let d = 1; d <= A.last; d++) {
-    const dd = p2(d), rows = raw[dd], iso = `${ym}-${dd}`, by = {}; if (!rows && A.staff.some(p => b.raw(A.s3, A.dcol[d] + p.row) != null) && !offReason(iso)) { const o = dayRows(b, d)[0]; if (o && !o[0].startsWith(iso)) checks.stale.push(`${d}일 시트에 ${o[0]} 자료가 남아 있음`); }
+    const dd = p2(d), rows = raw[dd], iso = `${ym}-${dd}`, by = {}; if (!rows && A.staff.some(p => b.raw(A.s3, A.dcol[d] + p.row) != null) && !offReason(iso)) { noRaw.push(d); const o = dayRows(b, d)[0]; if (o && !o[0].startsWith(iso)) checks.stale.push(`${d}일 시트에 ${o[0]} 자료가 남아 있음`); }
     if (rows) { const end = Math.max(rows.length + 1, b.sheets[dd].maxR); rows.forEach(r => by[r[2]] = r); for (let i = 0; i + 2 <= end; i++) for (let c = 0; c < 14; c++) { const v = !rows[i] ? null : c < 13 ? rows[i][c] || null : ((S.data.att.fix || {})[`${iso}|${rows[i][2]}`] || {}).note; if (c === 13 && !v && rows[i]) continue; const at = colName(c + 1) + (i + 2); if (rawText(b.raw(dd, at), c) !== (v || '')) b.set(dd, at, v || null); } }
     for (const p of A.staff) {
       const ref = A.dcol[d] + p.row, hrf = A.dcol[d] + (p.row + 1), base = b.raw(A.s3, ref); if (base == null) { const k = `${p.name}|${iso}`, w = exp.get(k) || (etc.has(k) ? { type: '기타' } : null), fx = (S.data.att.fix || {})[`${iso}|${p.name}`]; if (w || (fx && fx.st)) { b.set(A.s3, ref, fx && fx.st || w.type); info[ref] = { name: p.name, iso, st: fx && fx.st || w.type, src: fx && fx.st ? 'fix' : 'leave', warn: [], fix: fx || {}, row: by[p.name] }; } else if (by[p.name] && by[p.name][6]) checks.off.push(`${mdw(iso)} ${p.name}`); continue; }
@@ -1333,7 +1368,7 @@ async function buildAtt(ym) { // 원본 양식 + 세콤 자료 + 고친 값 → 
     }
   }
   for (const p of A.staff) for (const w of A.wk) { const v = A.srow[p.name] && b.val(A.s2, w.col + A.srow[p.name]); if (typeof v === 'number' && v * 24 >= 48) checks.over.push(`${p.name} ${w.n}주차 — ${fmtValue(v, '[h]:mm').text}${v * 24 > 52 ? ' (52시간 초과)' : ''}`); }
-  return { b, A, info, checks, raw };
+  return { b, A, info, checks, raw, noRaw };
 }
 
 // ── 연차사용대장 구조 읽기
@@ -1440,6 +1475,12 @@ async function bookPage(title, load, keep) { // 불러오는 동안 화면이 �
   catch (e) { console.error(e); if (q === bookSeq) v.innerHTML = `<div class="wrap"><div class="page-head"><h1>${title}</h1></div><p class="calc-warn">${esc(e.message)}</p><p><a href="#/s/attendance">근태 페이지로</a></p></div>`; }
 }
 const warnBar = () => canEdit() && !ghReady() ? '<div class="warn-banner">GitHub 연결 전이라 바꾼 내용이 저장되지 않습니다. 설정에서 토큰을 먼저 등록해 주세요.</div>' : '';
+async function downloadReport(ym, X, t, btn) { // 앞의 세 시트만, 수식 대신 값으로
+  const c = X.checks, w = [X.noRaw.length && `세콤 자료가 없는 근무일 ${X.noRaw.length}일 (${X.noRaw.length > 6 ? `${X.noRaw[0]}일 ~ ${X.noRaw[X.noRaw.length - 1]}일` : X.noRaw.map(d => d + '일').join(', ')})`, c.none.length && `출퇴근 기록 없음 ${c.none.length}건`, c.diff.length && `세콤과 연차대장이 다름 ${c.diff.length}건`, c.sched.length && `처음 보는 근무스케줄·상태 ${c.sched.length}건`].filter(Boolean);
+  if (w.length && !await new Promise(res => modal(`<h2>보고 전에 확인할 것이 있습니다</h2><div class="md">${ul(w)}</div><p class="fine">지금 화면에 보이는 값 그대로 보고용 파일을 만듭니다.</p><div class="actions"><button class="btn" data-x>취소</button><button class="btn primary" data-ok>그대로 내려받기</button></div>`, (box, close) => { box.querySelector('[data-x]').onclick = () => { close(); res(false); }; box.querySelector('[data-ok]').onclick = () => { close(); res(true); }; $('#modal').onclick = null; }))) return;
+  const ext = X.b.bin ? 'xlsb' : (t.name.match(/\.(xls[xm])$/i) || [, 'xlsx'])[1].toLowerCase();
+  await saveBook({ save: async () => { const R = await buildAtt(ym); return R.b.saveReport([R.A.s1, R.A.s2, R.A.s3]); } }, `아톤모빌리티_${ym.slice(2, 4)}년_${ym.slice(5)}월근태현황_보고.${ext}`, btn);
+}
 async function saveBook(b, name, btn) { const t = btn.textContent; btn.disabled = true; btn.textContent = '만드는 중…'; try { const blob = await b.save(), a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); toast('엑셀을 내려받았습니다.'); } catch (e) { console.error(e); toast('엑셀 만들기 실패: ' + e.message, true); } finally { btn.disabled = false; btn.textContent = t; } }
 const unsupNote = (b, sh) => { const u = [...(b.unsup || [])].filter(x => x.startsWith(sh + '!')); return u.length ? `<p class="fine bad">웹에서 계산하지 못하는 수식 ${u.length}칸은 엑셀에 저장돼 있던 값으로 보입니다 (${esc(u.slice(0, 5).map(x => x.split('!').pop()).join(', '))}${u.length > 5 ? ' 등' : ''}). 내려받아 엑셀에서 열면 다시 계산됩니다.</p>` : ''; };
 const freezeCol = () => innerWidth > 860;
@@ -1452,12 +1493,12 @@ function renderAtt(ym, tab, keep) {
     const X = await buildAtt(ym), { b, A, info, checks, raw } = X, days = Array.from({ length: A.last }, (_, i) => p2(i + 1)), tabs = [A.s3, A.s2, A.s1], cur = days.includes(tab) ? tab : tabs[+tab] || A.s3, ti = tabs.indexOf(cur);
     const opt = cur === A.s3 ? { fx: freezeCol() ? 3 : 0, fy: 0, cell: (ref, r, c, v) => { const o = info[ref]; if (!o) return null; const isSt = A.staff.some(p => p.row === r); return { click: canEdit(), cls: `${isSt ? (o.src === 'fix' ? 'mfix' : '') : o.fixH ? 'mfix' : o.est ? 'mest' : ''} ${isSt && o.warn.some(w => w[0] === 'none' || w[0] === 'diff') ? 'mwarn' : ''}`, label: `${o.name} ${mdw(o.iso)} ${isSt ? '상태' : '총 근무'} ${fmtValue(v, '[h]:mm').text || '비어 있음'}`, tip: o.warn.map(w => w[1]).join('\n') }; } } : cur === A.s2 ? { fx: freezeCol() ? 6 : 0, fy: 5 } : { fy: ti < 0 ? 1 : 0 };
     const CK = [['none', '출퇴근 기록 없음', '8시간으로 보정했습니다. 휴가 누락이나 외근이 아닌지 확인하고, 다르면 칸을 눌러 고치세요.'], ['diff', '세콤과 연차대장이 다름', '연차대장(또는 직접 고친 값)을 따랐습니다. 어느 쪽이 맞는지 확인하세요.'], ['over', '주 48시간 이상', '52시간에 가까운 직원입니다. 보정한 시간도 포함됩니다.'], ['sched', '처음 보는 근무스케줄·상태', '표시한 상태로 넣었습니다. 다르면 칸을 눌러 고치세요.'], ['off', '휴일 출근', '엑셀 양식에서 휴일인 칸이라 근태현황에는 넣지 않았습니다. 날짜 시트에는 있습니다.'], ['stale', '다른 달 자료가 남은 날짜 시트', '아직 이 날짜의 세콤 자료가 없어 엑셀에 남아 있던 자료로 계산되고 있습니다. 세콤 파일을 올리면 바뀝니다.'], ['miss', '출근·퇴근 한쪽 누락', '8시간(반차는 4시간)으로 보정했습니다. 분홍색 칸입니다.']], cnt = CK.reduce((a, [k]) => a + checks[k].length, 0), nd = Object.keys(raw).length;
-    return { html: `<div class="page-head"><h1>${title}${bookBtns('<button class="btn small primary" id="bkDown">⬇ 엑셀 내려받기</button>')}</h1><p class="summary">${nd ? `세콤 자료 ${nd}일 반영 (${+Object.keys(raw).sort()[0]}일 ~ ${+Object.keys(raw).sort().pop()}일)` : '세콤 자료가 아직 없습니다. 파일을 올리면 채워집니다.'} · <a href="#/ledger/${A.y}">${A.y}년 연차사용대장</a></p></div>${warnBar()}${nav}
+    return { html: `<div class="page-head"><h1>${title}${bookBtns('<button class="btn small" id="bkRep" title="근태현황·근무시간통계·본부별 근태현황 시트만">⬇ 보고용 내려받기</button><button class="btn small primary" id="bkDown">⬇ 엑셀 내려받기</button>')}</h1><p class="summary">${nd ? `세콤 자료 ${nd}일 반영 (${+Object.keys(raw).sort()[0]}일 ~ ${+Object.keys(raw).sort().pop()}일)` : '세콤 자료가 아직 없습니다. 파일을 올리면 채워집니다.'} · <a href="#/ledger/${A.y}">${A.y}년 연차사용대장</a></p></div>${warnBar()}${nav}
       <nav class="toc lgtabs sub">${tabs.map((n, i) => `<a href="#/att/${ym}/${i}" class="${n === cur ? 'on' : ''}">${esc(n)}</a>`).join('')}<label class="daysel">날짜 시트 <select id="daySel"><option value="">선택</option>${days.map(x => `<option value="${x}" ${x === cur ? 'selected' : ''}>${+x}일${raw[x] ? '' : ' (비어 있음)'}</option>`).join('')}</select></label></nav>
       <div class="xlwrap" tabindex="0" role="region" aria-label="${esc(cur)} 표">${b.html(cur, opt)}</div>${unsupNote(b, cur)}
       ${cur === A.s3 ? `<p class="fine lgkey"><span class="k mest"></span>8시간·4시간으로 보정 <span class="k mfix"></span>직접 고침 <span class="k mwarn"></span>확인 필요${canEdit() ? ' · 상태나 총 근무 칸을 누르면 고칠 수 있습니다' : ''}</p>` : ''}
       <section class="section"><h2>확인할 것 <span class="fine">${cnt}건</span></h2>${cnt ? CK.filter(([k]) => checks[k].length).map(([k, h, n]) => `<details class="chk" ${k === 'miss' ? '' : 'open'}><summary><b>${h}</b> ${checks[k].length}건</summary><p class="fine">${n}</p><div class="md"><ul>${checks[k].map(x => `<li>${esc(x)}</li>`).join('')}</ul></div></details>`).join('') : '<p class="muted">확인할 항목이 없습니다.</p>'}</section>`,
-    wire: () => { $('#bkDown').onclick = e => saveBook(b, t.name, e.currentTarget); $('#daySel').onchange = e => { if (e.target.value) location.hash = `#/att/${ym}/${e.target.value}`; }; $$('.xl [data-ref]').forEach(x => x.onclick = () => dayModal(info[x.dataset.ref], ym, tab)); } };
+    wire: () => { $('#bkDown').onclick = e => saveBook(b, t.name, e.currentTarget); $('#bkRep').onclick = e => downloadReport(ym, X, t, e.currentTarget); $('#daySel').onchange = e => { if (e.target.value) location.hash = `#/att/${ym}/${e.target.value}`; }; $$('.xl [data-ref]').forEach(x => x.onclick = () => dayModal(info[x.dataset.ref], ym, tab)); } };
   }, keep);
 }
 function dayModal(o, ym, tab) {
