@@ -1198,6 +1198,11 @@ class BinBook extends Book {
     }
     for (const x of xf) x.fmt = nf[x.fmt] || Book.BUILTIN[x.fmt] || 'General'; return this._st = { xf, dxf };
   }
+  async dropIndex(zip, path) { // 줄 위치 색인(binaryIndex)은 시트를 고치면 맞지 않으므로 뺀다. 엑셀이 저장할 때 다시 만든다
+    const rp = path.replace(/([^/]+)$/, '_rels/$1.rels'), t = await zipText(zip, rp); if (!t) return; const m = t.match(/<Relationship [^>]*xlBinaryIndex[^>]*\/>/); if (!m) return; const g = 'xl/worksheets/' + m[0].match(/Target="([^"]+)"/)[1].split('/').pop();
+    const rest = t.replace(m[0], ''); if (/<Relationship /.test(rest)) await zipSet(zip, rp, rest); else zip.splice(zip.findIndex(f => f.name === rp), 1);
+    const i = zip.findIndex(f => f.name === g); if (i >= 0) zip.splice(i, 1); const ct = await zipText(zip, '[Content_Types].xml'); await zipSet(zip, '[Content_Types].xml', ct.replace(new RegExp(`<Override[^>]*PartName="/${g.replace(/[.]/g, '\\.')}"[^>]*/>`), ''));
+  }
   async save() {
     const zip = this.zip.slice(), same = (a, b) => typeof a === 'number' && typeof b === 'number' ? Math.abs(a - b) <= 1e-12 * Math.max(1, Math.abs(a)) : isErr(a) && isErr(b) ? a.c === b.c : (a ?? '') === (b ?? ''), errNo = e => +(Object.keys(BERR).find(k => BERR[k] === e.c) || 42);
     const plain = c => { const hd = [le(c.c - 1, 4), le(c.s, 3), le(0, 1)], v = c.v; if (v == null) return binRec(1, joinU8(hd)); if (typeof v === 'number') return binRec(5, joinU8([...hd, leF(v)])); if (typeof v === 'boolean') return binRec(4, joinU8([...hd, le(+v, 1)])); if (isErr(v)) return binRec(3, joinU8([...hd, le(errNo(v), 1)])); return this.sstIdx.has(v) ? binRec(7, joinU8([...hd, le(this.sstIdx.get(v), 4)])) : binRec(6, joinU8([...hd, leS(v)])); };
@@ -1215,7 +1220,7 @@ class BinBook extends Book {
           else { const nx = Object.keys(hdr).map(Number).filter(x => x > r).sort((a, b) => a - b)[0]; let i = nx ? hdr[nx] - 1 : S0.recs.findIndex(x => x.t === 146) - 1; if (nx) while ([37, 38, 1024].includes(S0.recs[i].t)) i--; else if (S0.recs[i].t === 37) i--; put(i, joinU8([binRec(0, joinU8([le(r - 1, 4), le(0, 4), le(Math.round(S0.lay.dh * 20), 2), le(0, 3), sp])), ...mine.map(plain)])); } }
         const w = S0.recs.findIndex(x => x.t === 148); if (w >= 0) { const q = new Rd(S0.recs[w].d), a = q.u32(), b = q.u32(), c = q.u32(), e = q.u32(); out[w] = binRec(148, joinU8([le(a, 4), le(Math.max(b, S0.maxR - 1), 4), le(c, 4), le(Math.max(e, S0.maxC - 1), 4)])); }
       }
-      if (hit) await zipSet(zip, S0.path, joinU8(out.flatMap((u, i) => ins.has(i) ? [u, ...ins.get(i)] : [u])));
+      if (hit) { await this.dropIndex(zip, S0.path); await zipSet(zip, S0.path, joinU8(out.flatMap((u, i) => ins.has(i) ? [u, ...ins.get(i)] : [u]))); }
     }
     const wb = binRecs(await zipBytes(zip, 'xl/workbook.bin')); let ch = false; const wo = wb.map(x => { if (x.t !== 157 || x.d.length < 26 || x.d[24] & 1) return x.raw; ch = true; const d = x.d.slice(); d[24] |= 1; return binRec(157, d); }); if (ch) await zipSet(zip, 'xl/workbook.bin', joinU8(wo));
     await this.dropCalcChain(zip); return zipSave(zip, 'application/vnd.ms-excel.sheet.binary.macroEnabled.12');
@@ -1227,7 +1232,7 @@ class BinBook extends Book {
 // S.data.att   = { raw: { '2027-01': { '04': [[13칸]…] } }, fix: { '2027-01-04|이름': { st, hrs, note } } }
 // S.data.leaves = [{ id, name, type, dates[], doc, note, src: manual|excel|att, at, by }]
 // 근태·휴가 자료는 열람자와 공유 링크에 주지 않는다 (redact)
-const LTYPES = ['연차', '반차', '기타'], ASTATUS = ['정상', '정상/야근', '외근', '연차', '반차', '지각', '기타'];
+const LTYPES = ['연차', '반차', '기타'], ASTATUS = ['정상', '정상/야근', '외근', '연차', '반차', '지각', '기타', '교육'];
 const RAWHEAD = ['근무일자', '조직', '이름', '직급', '근무조', '근무스케줄', '출근시간', '퇴근시간', '출근판정', '퇴근판정', '지각시간', '야간근무시간', '총근무시간'];
 const canSeeBooks = () => S.me && !S.shareId && !!S.dek && S.me.role !== 'viewer';
 const HOLIDAYS = { // 관공서 공휴일 (우주항공청 2027년 월력요항 기준, 임시공휴일은 지정되면 추가)
@@ -1247,6 +1252,10 @@ const bk = () => { const d = S.data; d.books = d.books || {}; d.books.att = d.bo
 const attMonths = () => { const d = S.data; return [...new Set([...Object.keys((d.books || {}).att || {}), ...Object.keys((d.att || {}).raw || {})])].sort(); };
 const leaveYears = () => { const d = S.data; return [...new Set([...Object.keys((d.books || {}).leave || {}), ...(d.leaves || []).map(e => e.dates[0].slice(0, 4))])].sort(); };
 const leaveMap = (src) => { const m = new Map(); for (const e of S.data.leaves || []) if (!src || src(e)) for (const d of e.dates) m.set(`${e.name}|${d}`, e); return m; };
+
+// 세콤 '반차+기타'(스페셜데이 등): 엑셀은 하루에 한 가지만 셀 수 있어, 회사 방식대로 기타는 그 주 토요일 칸에 적는다
+const satOf = iso => { const d = fromIso(iso); return isoD(addDays(d, 6 - d.getDay())); };
+function etcMap() { const m = new Map(), A = S.data.att || {}; for (const [ym, days] of Object.entries(A.raw || {})) for (const [dd, rows] of Object.entries(days)) for (const r of rows) if (/반차/.test(r[5]) && /기타/.test(r[5])) { const iso = `${ym}-${dd}`, fx = (A.fix || {})[`${iso}|${r[2]}`]; if (!(fx && fx.st && fx.st !== '반차')) m.set(`${r[2]}|${satOf(iso)}`, iso); } return m; }
 
 // ── 원본 엑셀 보관 (원본 데이터 키로 잠금)
 const TPLBYTES = new Map();
@@ -1284,31 +1293,42 @@ function resolveDay(name, iso, base, row, explicit) {
   if (row) {
     const sc = row[5], out = base === '외근'; const night = textNum(row[11]) > 0;
     raw = /반차/.test(sc) ? '반차' : /연차|월차/.test(sc) ? '연차' : /휴가/.test(row[8]) || /예비군|민방위|경조|공가|병가|특별|휴가|휴무|생일|기념일|스페셜/.test(sc) ? '기타' : out ? '외근' : /지각/.test(row[8]) ? '지각' : night ? '정상/야근' : '정상';
-    if (raw === '기타' || !/^(평일|연차|월차|오전반차|오후반차|반차)$/.test(sc)) o.warn.push(['sched', `근무스케줄 '${sc}' → ${raw}`]);
+    if (raw === '기타' || !/^(평일|연차|월차|오전반차|오후반차|반차|반차\+기타)$/.test(sc)) o.warn.push(['sched', `근무스케줄 '${sc}' → ${raw}`]);
     o.st = raw; o.src = 'raw';
   }
   if (explicit) { if (row && raw !== explicit.type) o.warn.push(['diff', `세콤 '${row[5]}' / 연차대장 '${explicit.type}'`]); o.st = explicit.type; o.src = 'leave'; }
-  if (fix.st) { if (explicit && explicit.type !== fix.st) o.warn.push(['diff', `근태에서 직접 고친 값 '${fix.st}' / 연차대장 '${explicit.type}'`]); o.st = fix.st; o.src = 'fix'; }
+  if (fix.st) { if (explicit && explicit.type !== fix.st) o.warn.push(['diff', `근태에서 직접 고친 값 '${fix.st}' / 연차대장 '${explicit.type}'`]); o.st = fix.st; o.src = 'fix'; o.warn = o.warn.filter(w => w[0] !== 'sched'); }
   if (row) {
     const tot = textNum(row[12]), has = tot > 0, noIn = !row[6] && !row[7];
     if (o.st === '연차' || o.st === '기타') o.hrs = has ? undefined : null;
     else if (base === '외근' && o.st === '외근') o.hrs = undefined;
-    else if (!has) { o.hrs = o.st === '반차' ? H8 / 2 : H8; o.est = true; if (o.st !== '외근') o.warn.push(noIn && o.st !== '반차' ? ['none', '출퇴근 기록 없음'] : ['miss', `${row[6] ? '퇴근' : '출근'} 기록 없음`]); }
+    else if (!has) { o.hrs = o.st === '반차' ? H8 / 2 : H8; o.est = true; if (o.st !== '외근' && o.st !== '교육') o.warn.push(noIn && o.st !== '반차' ? ['none', '출퇴근 기록 없음'] : ['miss', `${row[6] ? '퇴근' : '출근'} 기록 없음`]); }
   } else if (o.src !== 'base' && (o.st === '연차' || o.st === '기타')) o.hrs = null;
-  if (fix.hrs) { o.hrs = textNum(fix.hrs); o.est = false; o.fixH = true; }
+  if (o.st && !ASTATUS.includes(o.st)) o.warn.push(['sched', `상태 '${o.st}' — 엑셀 집계에 들어가지 않는 글자`]);
+  if (fix.hrs) { o.hrs = fix.hrs === '없음' ? null : textNum(fix.hrs); o.est = false; o.fixH = true; o.warn = o.warn.filter(w => w[0] !== 'miss'); }
   return o;
 }
+function keepTyped(b, A) { // 올린 근태 파일의 근태현황에 직접 적은 값이 자동 판정과 다르면 '직접 고침'으로 남긴다
+  const exp = leaveMap(e => e.src !== 'att'), etc = etcMap(), F = S.data.att.fix, R = S.data.att.raw[A.key] || {}, hm = v => { const m = Math.round(v * 1440); return `${Math.floor(m / 60)}:${p2(m % 60)}`; }; let n = 0; const isos = [];
+  for (let d = 1; d <= A.last; d++) { const dd = p2(d), iso = `${A.key}-${dd}`, rows = R[dd]; if (rows && JSON.stringify(rows) !== JSON.stringify(dayRows(b, d))) continue;
+    for (const p of A.staff) { const ref = A.dcol[d] + p.row, base = b.raw(A.s3, ref), k = `${iso}|${p.name}`; if (typeof base !== 'string' || !base.trim()) continue; const row = rows && rows.find(r => r[2] === p.name), st = base.trim(), cur = F[k] || {}, x = {};
+      if (!row) { if (st !== '정상' && st !== '외근' && cur.st !== st && !(exp.get(`${p.name}|${iso}`) || {}).type && !etc.has(`${p.name}|${iso}`)) x.st = st; }
+      else { const o = resolveDay(p.name, iso, st === '외근' ? '외근' : '정상', row, exp.get(`${p.name}|${iso}`)); if (o.st !== st) x.st = st; const h = b.sheets[A.s3].cells.get(A.dcol[d] + (p.row + 1)); if (h && !h.f && st !== '외근') { const v = typeof h.v === 'string' ? textNum(h.v) : h.v, q = resolveDay(p.name, iso, '정상', row, x.st ? { type: x.st } : exp.get(`${p.name}|${iso}`)), a = q.hrs === undefined ? textNum(row[12]) - 1 / 24 : q.hrs; if (v == null || isNaN(v) ? a != null : a == null || Math.abs(a - v) > 1e-4) x.hrs = v == null || isNaN(v) ? '없음' : hm(v); } }
+      if (Object.keys(x).length) { F[k] = { ...cur, ...x }; n++; isos.push(iso); } } }
+  return { n, isos };
+}
 async function buildAtt(ym) { // 원본 양식 + 세콤 자료 + 고친 값 → 완성된 월 근태 파일
-  const t = S.data.books.att[ym], b = await Book.open(await tplBytes(t.id)), A = attShape(b), raw = ((S.data.att || {}).raw || {})[ym] || {}, exp = leaveMap(e => e.src !== 'att'), info = {}, checks = { none: [], miss: [], diff: [], sched: [], off: [], over: [] };
+  const t = S.data.books.att[ym], b = await Book.open(await tplBytes(t.id)), A = attShape(b), raw = ((S.data.att || {}).raw || {})[ym] || {}, exp = leaveMap(e => e.src !== 'att'), info = {}, checks = { none: [], miss: [], diff: [], sched: [], off: [], over: [], stale: [] }, etc = etcMap();
   for (let d = 1; d <= A.last; d++) {
-    const dd = p2(d), rows = raw[dd], iso = `${ym}-${dd}`, by = {};
-    if (rows) { const end = Math.max(rows.length + 1, b.sheets[dd].maxR); rows.forEach(r => by[r[2]] = r); for (let i = 0; i + 2 <= end; i++) for (let c = 0; c < 14; c++) { const v = !rows[i] ? null : c < 13 ? rows[i][c] || null : ((S.data.att.fix || {})[`${iso}|${rows[i][2]}`] || {}).note; if (c === 13 && !v && rows[i]) continue; b.set(dd, colName(c + 1) + (i + 2), v || null); } }
+    const dd = p2(d), rows = raw[dd], iso = `${ym}-${dd}`, by = {}; if (!rows && A.staff.some(p => b.raw(A.s3, A.dcol[d] + p.row) != null) && !offReason(iso)) { const o = dayRows(b, d)[0]; if (o && !o[0].startsWith(iso)) checks.stale.push(`${d}일 시트에 ${o[0]} 자료가 남아 있음`); }
+    if (rows) { const end = Math.max(rows.length + 1, b.sheets[dd].maxR); rows.forEach(r => by[r[2]] = r); for (let i = 0; i + 2 <= end; i++) for (let c = 0; c < 14; c++) { const v = !rows[i] ? null : c < 13 ? rows[i][c] || null : ((S.data.att.fix || {})[`${iso}|${rows[i][2]}`] || {}).note; if (c === 13 && !v && rows[i]) continue; const at = colName(c + 1) + (i + 2); if (rawText(b.raw(dd, at), c) !== (v || '')) b.set(dd, at, v || null); } }
     for (const p of A.staff) {
-      const ref = A.dcol[d] + p.row, hrf = A.dcol[d] + (p.row + 1), base = b.raw(A.s3, ref); if (base == null) { if (by[p.name] && by[p.name][6]) checks.off.push(`${mdw(iso)} ${p.name}`); continue; }
+      const ref = A.dcol[d] + p.row, hrf = A.dcol[d] + (p.row + 1), base = b.raw(A.s3, ref); if (base == null) { const k = `${p.name}|${iso}`, w = exp.get(k) || (etc.has(k) ? { type: '기타' } : null), fx = (S.data.att.fix || {})[`${iso}|${p.name}`]; if (w || (fx && fx.st)) { b.set(A.s3, ref, fx && fx.st || w.type); info[ref] = { name: p.name, iso, st: fx && fx.st || w.type, src: fx && fx.st ? 'fix' : 'leave', warn: [], fix: fx || {}, row: by[p.name] }; } else if (by[p.name] && by[p.name][6]) checks.off.push(`${mdw(iso)} ${p.name}`); continue; }
       const o = resolveDay(p.name, iso, rows && base !== '외근' ? '정상' : base, by[p.name], exp.get(`${p.name}|${iso}`)); info[ref] = info[hrf] = { ...o, name: p.name, iso };
       if (rows && !by[p.name]) o.warn.push(['none', '세콤 자료에 없음']);
       if (o.st !== base) b.set(A.s3, ref, o.st);
-      if (o.hrs !== undefined) b.set(A.s3, hrf, o.hrs); else if (rows && base !== '외근' && !b.sheets[A.s3].cells.get(hrf).f) b.setFormula(A.s3, hrf, `IFERROR(VLOOKUP($C${p.row},'${dd}'!$C$2:$M$40,11,0)-TIME(1,0,0),"")`);
+      const hb = b.raw(A.s3, hrf), hn = typeof hb === 'string' ? textNum(hb) : hb;
+      if (o.hrs !== undefined) { if (b.sheets[A.s3].cells.get(hrf).f || (o.hrs == null ? hn != null : hn == null || Math.abs(hn - o.hrs) > 1e-6)) b.set(A.s3, hrf, o.hrs); } else if (rows && base !== '외근' && !b.sheets[A.s3].cells.get(hrf).f) b.setFormula(A.s3, hrf, `IFERROR(VLOOKUP($C${p.row},'${dd}'!$C$2:$M$40,11,0)-TIME(1,0,0),"")`);
       for (const [k, x] of o.warn) checks[k].push(`${mdw(iso)} ${p.name} — ${x}`);
     }
   }
@@ -1350,12 +1370,12 @@ async function readUpload(file) {
 
 // ── 근태의 휴가를 연차대장에 맞춘다 (근태에서 온 기록만 더하고 뺀다)
 async function syncLeaves(isos) {
-  bk(); const res = { add: [], del: [] }, exp = leaveMap(e => e.src !== 'att'), cur = leaveMap(e => e.src === 'att'), byYm = {}; for (const i of isos) (byYm[i.slice(0, 7)] = byYm[i.slice(0, 7)] || []).push(i);
+  bk(); const res = { add: [], del: [] }, exp = leaveMap(e => e.src !== 'att'), cur = leaveMap(e => e.src === 'att'), etc = etcMap(), byYm = {}; isos = [...new Set(isos.flatMap(i => [i, satOf(i)]))]; for (const i of isos) (byYm[i.slice(0, 7)] = byYm[i.slice(0, 7)] || []).push(i);
   for (const [ym, list] of Object.entries(byYm)) {
     const raw = S.data.att.raw[ym] || {}; let names = null, field = new Set(); if (S.data.books.att[ym]) { const b = await Book.open(await tplBytes(S.data.books.att[ym].id)), A = attShape(b); names = A.staff.map(p => p.name); for (const p of A.staff) if (Object.values(A.dcol).some(c => b.raw(A.s3, c + p.row) === '외근')) field.add(p.name); }
-    for (const iso of list) { const rows = raw[iso.slice(8)] || [], who = new Set([...rows.map(r => r[2]), ...(names || []), ...[...cur.keys()].filter(k => k.endsWith('|' + iso)).map(k => k.split('|')[0])]);
-      for (const n of who) { const row = rows.find(r => r[2] === n), fix = S.data.att.fix[`${iso}|${n}`], key = `${n}|${iso}`, had = cur.get(key), o = row || fix ? resolveDay(n, iso, field.has(n) ? '외근' : '정상', row, null) : { st: '' }, want = !exp.has(key) && !offReason(iso) && LTYPES.includes(o.st) ? o.st : '';
-        if (had && had.type === want) continue; if (had) { S.data.leaves = S.data.leaves.filter(e => e !== had); res.del.push(`${mdw(iso)} ${n} ${had.type}`); } if (want) { S.data.leaves.push({ id: uid(), name: n, type: want, dates: [iso], doc: '', note: fix && fix.st ? '근태에서 직접 입력' : `세콤 ${row ? row[5] : ''}`, src: 'att', at: nowIso(), by: S.me.name || S.me.id }); res.add.push(`${mdw(iso)} ${n} ${want}`); } } }
+    for (const iso of list) { const rows = raw[iso.slice(8)] || [], who = new Set([...rows.map(r => r[2]), ...(names || []), ...[...cur.keys(), ...etc.keys()].filter(k => k.endsWith('|' + iso)).map(k => k.split('|')[0])]);
+      for (const n of who) { const row = rows.find(r => r[2] === n), fix = S.data.att.fix[`${iso}|${n}`], key = `${n}|${iso}`, had = cur.get(key), o = row || fix ? resolveDay(n, iso, field.has(n) ? '외근' : '정상', row, null) : { st: etc.has(key) ? '기타' : '' }, want = !exp.has(key) && (!offReason(iso) || (fix && fix.st) || etc.has(key)) && LTYPES.includes(o.st) ? o.st : '';
+        if (had && had.type === want) continue; if (had) { S.data.leaves = S.data.leaves.filter(e => e !== had); res.del.push(`${mdw(iso)} ${n} ${had.type}`); } if (want) { S.data.leaves.push({ id: uid(), name: n, type: want, dates: [iso], doc: '', note: fix && fix.st ? '근태에서 직접 입력' : row ? `세콤 ${row[5]}` : etc.has(key) ? `세콤 반차+기타 ${mdw(etc.get(key))}분` : '', src: 'att', at: nowIso(), by: S.me.name || S.me.id }); res.add.push(`${mdw(iso)} ${n} ${want}`); } } }
   }
   return res;
 }
@@ -1376,8 +1396,8 @@ async function applyUploads(got, bad) {
       lines.push(`<b>${g.year}년 연차사용대장</b> 양식 ${was ? '교체' : '등록'} — ${Object.keys(g.staff).length}명${add.length ? `, 적혀 있던 휴가 ${add.length}건 가져옴` : ''}`); dest = dest || `#/ledger/${g.key}`;
     }
     for (const g of got.filter(x => x.kind === 'att')) {
-      const was = await store(g, d.books.att), R = d.att.raw[g.key] = d.att.raw[g.key] || {}; let k = 0; for (let i = 1; i <= g.last; i++) { const rows = dayRows(g.b, i); if (rows.length && !R[p2(i)] && rows.every(r => r[0].startsWith(`${g.key}-${p2(i)}`))) { R[p2(i)] = rows; k++; } } if (!Object.keys(R).length) delete d.att.raw[g.key]; else Object.keys(R).forEach(x => touch.add(`${g.key}-${x}`));
-      lines.push(`<b>${ymLabel(g.key)} 근태 파일</b> 양식 ${was ? '교체' : '등록'} — ${g.staff.length}명${k ? `, 들어 있던 ${k}일치 자료 가져옴` : ''}`); dest = `#/att/${g.key}`;
+      const was = await store(g, d.books.att), R = d.att.raw[g.key] = d.att.raw[g.key] || {}; let k = 0; for (let i = 1; i <= g.last; i++) { const rows = dayRows(g.b, i); if (rows.length && !R[p2(i)] && rows.every(r => r[0].startsWith(`${g.key}-${p2(i)}`))) { R[p2(i)] = rows; k++; } } if (!Object.keys(R).length) delete d.att.raw[g.key]; else Object.keys(R).forEach(x => touch.add(`${g.key}-${x}`)); const kt = keepTyped(g.b, g); kt.isos.forEach(x => touch.add(x));
+      lines.push(`<b>${ymLabel(g.key)} 근태 파일</b> 양식 ${was ? '교체' : '등록'} — ${g.staff.length}명${k ? `, 들어 있던 ${k}일치 자료 가져옴` : ''}${kt.n ? `, 근태현황에 직접 적은 값 ${kt.n}칸 유지` : ''}`); dest = `#/att/${g.key}`;
     }
     for (const g of got.filter(x => x.kind === 'raw')) for (const [ym, days] of Object.entries(g.months).sort()) {
       const R = d.att.raw[ym] = d.att.raw[ym] || {}, ks = Object.keys(days).sort(), rep = ks.filter(k => R[k]); for (const k of ks) { R[k] = days[k]; touch.add(`${ym}-${k}`); }
@@ -1431,7 +1451,7 @@ function renderAtt(ym, tab, keep) {
   return bookPage(title, async () => {
     const X = await buildAtt(ym), { b, A, info, checks, raw } = X, days = Array.from({ length: A.last }, (_, i) => p2(i + 1)), tabs = [A.s3, A.s2, A.s1], cur = days.includes(tab) ? tab : tabs[+tab] || A.s3, ti = tabs.indexOf(cur);
     const opt = cur === A.s3 ? { fx: freezeCol() ? 3 : 0, fy: 0, cell: (ref, r, c, v) => { const o = info[ref]; if (!o) return null; const isSt = A.staff.some(p => p.row === r); return { click: canEdit(), cls: `${isSt ? (o.src === 'fix' ? 'mfix' : '') : o.fixH ? 'mfix' : o.est ? 'mest' : ''} ${isSt && o.warn.some(w => w[0] === 'none' || w[0] === 'diff') ? 'mwarn' : ''}`, label: `${o.name} ${mdw(o.iso)} ${isSt ? '상태' : '총 근무'} ${fmtValue(v, '[h]:mm').text || '비어 있음'}`, tip: o.warn.map(w => w[1]).join('\n') }; } } : cur === A.s2 ? { fx: freezeCol() ? 6 : 0, fy: 5 } : { fy: ti < 0 ? 1 : 0 };
-    const CK = [['none', '출퇴근 기록 없음', '8시간으로 보정했습니다. 휴가 누락이나 외근이 아닌지 확인하고, 다르면 칸을 눌러 고치세요.'], ['diff', '세콤과 연차대장이 다름', '연차대장(또는 직접 고친 값)을 따랐습니다. 어느 쪽이 맞는지 확인하세요.'], ['over', '주 48시간 이상', '52시간에 가까운 직원입니다. 보정한 시간도 포함됩니다.'], ['sched', '처음 보는 근무스케줄', '표시한 상태로 넣었습니다. 다르면 칸을 눌러 고치세요.'], ['off', '휴일 출근', '엑셀 양식에서 휴일인 칸이라 근태현황에는 넣지 않았습니다. 날짜 시트에는 있습니다.'], ['miss', '출근·퇴근 한쪽 누락', '8시간(반차는 4시간)으로 보정했습니다. 분홍색 칸입니다.']], cnt = CK.reduce((a, [k]) => a + checks[k].length, 0), nd = Object.keys(raw).length;
+    const CK = [['none', '출퇴근 기록 없음', '8시간으로 보정했습니다. 휴가 누락이나 외근이 아닌지 확인하고, 다르면 칸을 눌러 고치세요.'], ['diff', '세콤과 연차대장이 다름', '연차대장(또는 직접 고친 값)을 따랐습니다. 어느 쪽이 맞는지 확인하세요.'], ['over', '주 48시간 이상', '52시간에 가까운 직원입니다. 보정한 시간도 포함됩니다.'], ['sched', '처음 보는 근무스케줄·상태', '표시한 상태로 넣었습니다. 다르면 칸을 눌러 고치세요.'], ['off', '휴일 출근', '엑셀 양식에서 휴일인 칸이라 근태현황에는 넣지 않았습니다. 날짜 시트에는 있습니다.'], ['stale', '다른 달 자료가 남은 날짜 시트', '아직 이 날짜의 세콤 자료가 없어 엑셀에 남아 있던 자료로 계산되고 있습니다. 세콤 파일을 올리면 바뀝니다.'], ['miss', '출근·퇴근 한쪽 누락', '8시간(반차는 4시간)으로 보정했습니다. 분홍색 칸입니다.']], cnt = CK.reduce((a, [k]) => a + checks[k].length, 0), nd = Object.keys(raw).length;
     return { html: `<div class="page-head"><h1>${title}${bookBtns('<button class="btn small primary" id="bkDown">⬇ 엑셀 내려받기</button>')}</h1><p class="summary">${nd ? `세콤 자료 ${nd}일 반영 (${+Object.keys(raw).sort()[0]}일 ~ ${+Object.keys(raw).sort().pop()}일)` : '세콤 자료가 아직 없습니다. 파일을 올리면 채워집니다.'} · <a href="#/ledger/${A.y}">${A.y}년 연차사용대장</a></p></div>${warnBar()}${nav}
       <nav class="toc lgtabs sub">${tabs.map((n, i) => `<a href="#/att/${ym}/${i}" class="${n === cur ? 'on' : ''}">${esc(n)}</a>`).join('')}<label class="daysel">날짜 시트 <select id="daySel"><option value="">선택</option>${days.map(x => `<option value="${x}" ${x === cur ? 'selected' : ''}>${+x}일${raw[x] ? '' : ' (비어 있음)'}</option>`).join('')}</select></label></nav>
       <div class="xlwrap" tabindex="0" role="region" aria-label="${esc(cur)} 표">${b.html(cur, opt)}</div>${unsupNote(b, cur)}
@@ -1443,12 +1463,12 @@ function renderAtt(ym, tab, keep) {
 function dayModal(o, ym, tab) {
   const r = o.row, k = `${o.iso}|${o.name}`, f = o.fix || {};
   modal(`<h2>${esc(o.name)} · ${mdw(o.iso)}</h2><p class="fine">${r ? `세콤: ${esc(r[5])} · 출근 ${esc((r[6] || '없음').slice(-8, -3) || '없음')} · 퇴근 ${esc((r[7] || '없음').slice(-8, -3) || '없음')} · 총 ${esc(r[12])}` : '세콤 자료 없음'}</p>
-    <label>상태<select id="dSt"><option value="">자동 (${esc(f.st ? '고치기 전 값으로' : o.st || '비어 있음')})</option>${ASTATUS.map(s => `<option ${f.st === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
-    <label>총 근무 <span class="fine">(점심 1시간을 뺀 시간. 비우면 자동)</span><input id="dH" placeholder="8:00" inputmode="numeric" value="${esc(f.hrs || '')}" autocomplete="off"></label>
+    <label>상태<select id="dSt"><option value="">자동 (${esc(f.st ? '고치기 전 값으로' : o.st || '비어 있음')})</option>${(f.st && !ASTATUS.includes(f.st) ? [f.st, ...ASTATUS] : ASTATUS).map(s => `<option ${f.st === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select></label>
+    <label>총 근무 <span class="fine">(점심 1시간을 뺀 시간. 비우면 자동, '없음'은 빈칸)</span><input id="dH" placeholder="8:00" value="${esc(f.hrs || '')}" autocomplete="off"></label>
     <label>비고 <span class="fine">(날짜 시트의 비고 칸에 들어갑니다)</span><input id="dN" value="${esc(f.note || '')}" ${r ? '' : 'disabled'} autocomplete="off"></label><p class="fine">연차·반차·기타로 바꾸면 연차사용대장에도 넣고, 다른 상태로 바꾸면 근태에서 넣었던 기록을 뺍니다.</p><p class="en-plan bad" id="dE"></p>
     <div class="actions"><button class="btn" data-x>취소</button><button class="btn primary" data-ok>적용</button></div>`, (box, close) => {
     box.querySelector('[data-x]').onclick = close; box.querySelector('[data-ok]').onclick = async () => {
-      const st = $('#dSt', box).value, h = $('#dH', box).value.trim(), n = $('#dN', box).value.trim(); if (h && (!/^\d{1,2}:[0-5]\d$/.test(h) || textNum(h) >= 1)) { $('#dE', box).textContent = '총 근무는 8:30처럼 시:분으로 적어 주세요.'; return; }
+      const st = $('#dSt', box).value, h = $('#dH', box).value.trim(), n = $('#dN', box).value.trim(); if (h && h !== '없음' && (!/^\d{1,2}:[0-5]\d$/.test(h) || textNum(h) >= 1)) { $('#dE', box).textContent = '총 근무는 8:30처럼 시:분으로 적어 주세요.'; return; }
       const d = bk(), x = {}; if (st) x.st = st; if (h) x.hrs = h; if (n) x.note = n; if (Object.keys(x).length) d.att.fix[k] = x; else delete d.att.fix[k]; close();
       try { const s = await syncLeaves([o.iso]); markDirty(`근태 수정: ${o.name} ${mdw(o.iso)} ${[st || '자동', h, n].filter(Boolean).join(' · ')}${s.add.length ? ' / 연차대장 추가' : ''}${s.del.length ? ' / 연차대장에서 뺌' : ''}`); await renderAtt(ym, tab, true); if (s.add.length || s.del.length) toast('연차사용대장도 함께 바꿨습니다.'); } catch (e) { toast(e.message, true); }
     };
