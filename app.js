@@ -1354,6 +1354,7 @@ function keepTyped(b, A) { // 올린 근태 파일의 근태현황에 직접 적
 }
 async function buildAtt(ym) { // 원본 양식 + 세콤 자료 + 고친 값 → 완성된 월 근태 파일
   const t = S.data.books.att[ym], b = await Book.open(await tplBytes(t.id)), A = attShape(b), raw = ((S.data.att || {}).raw || {})[ym] || {}, exp = leaveMap(e => e.src !== 'att'), info = {}, checks = { none: [], miss: [], diff: [], sched: [], off: [], over: [], stale: [] }, etc = etcMap(), noRaw = [];
+  for (const c of ['A2', 'B2', 'C2']) if (/^\d{1,2}월전사근태현황$/.test(squash(b.val(A.s3, c)))) b.set(A.s3, c, null); // 2027년 양식의 근태현황 시트에만 잘못 들어간 제목. 줄은 그대로 두고 글자만 비운다
   for (let d = 1; d <= A.last; d++) {
     const dd = p2(d), rows = raw[dd], iso = `${ym}-${dd}`, by = {}; if (!rows && A.staff.some(p => b.raw(A.s3, A.dcol[d] + p.row) != null) && !offReason(iso)) { noRaw.push(d); const o = dayRows(b, d)[0]; if (o && !o[0].startsWith(iso)) checks.stale.push(`${d}일 시트에 ${o[0]} 자료가 남아 있음`); }
     if (rows) { const end = Math.max(rows.length + 1, b.sheets[dd].maxR); rows.forEach(r => by[r[2]] = r); for (let i = 0; i + 2 <= end; i++) for (let c = 0; c < 14; c++) { const v = !rows[i] ? null : c < 13 ? rows[i][c] || null : ((S.data.att.fix || {})[`${iso}|${rows[i][2]}`] || {}).note; if (c === 13 && !v && rows[i]) continue; const at = colName(c + 1) + (i + 2); if (rawText(b.raw(dd, at), c) !== (v || '')) b.set(dd, at, v || null); } }
