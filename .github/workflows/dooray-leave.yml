@@ -1,0 +1,25 @@
+name: 두레이 휴가 신청 확인
+on:
+  schedule:
+    - cron: '17 0-9 * * 1-5' # 평일 09:17~18:17 (한국 시간)
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['dooray/pub.json', 'tools/dooray-leave.mjs']
+permissions:
+  contents: write # dooray/inbox.json 저장용
+concurrency:
+  group: dooray-leave
+jobs:
+  collect:
+    if: github.repository == 'nohdaeyoung/hr-handover'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: node tools/dooray-leave.mjs
+        env:
+          DOORAY_TOKEN: ${{ secrets.DOORAY_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}

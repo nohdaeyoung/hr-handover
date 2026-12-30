@@ -67,7 +67,7 @@ const keysFor = role => keyBytesFor(S.keySet, role);
 function redact(data) { // the copy guests (열람자) receive: no account passwords, no settings
   const c = JSON.parse(JSON.stringify(data));
   for (const sh of c.sheets) for (const sec of sh.sections) sec.secrets = (sec.secrets || []).map(k => ({ ...k, pw: k.pw ? '' : '', hidden: !!k.pw }));
-  c.history = []; delete c.shares; delete c.books; delete c.att; delete c.leaves; // 근태·휴가 자료는 열람자에게 주지 않는다
+  c.history = []; delete c.shares; delete c.books; delete c.att; delete c.leaves; delete c.inbox; // 근태·휴가 자료는 열람자에게 주지 않는다
   c.settings = { github: { owner: (c.settings.github || {}).owner, repo: (c.settings.github || {}).repo, branch: (c.settings.github || {}).branch } };
   return c;
 }
@@ -388,7 +388,7 @@ function sheetById(id) { return S.data.sheets.find(s => s.id === id); }
 function renderSidebar() {
   const groups = ['인사', '총무'];
   const route = location.hash;
-  let h = `<nav class="nav nav-home"><a href="#/" class="${route === '' || route === '#/' ? 'active' : ''}"><span>홈 · 월간 흐름</span></a>${canSeeBooks() ? `<a href="#/att" class="${route.startsWith('#/att') ? 'active' : ''}"><span>월 근태현황</span></a><a href="#/ledger" class="${route.startsWith('#/ledger') ? 'active' : ''}"><span>연차사용대장</span></a>` : ''}</nav>`;
+  let h = `<nav class="nav nav-home"><a href="#/" class="${route === '' || route === '#/' ? 'active' : ''}"><span>홈 · 월간 흐름</span></a>${canSeeBooks() ? `<a href="#/att" class="${route.startsWith('#/att') ? 'active' : ''}"><span>월 근태현황</span></a><a href="#/ledger" class="${route.startsWith('#/ledger') ? 'active' : ''}"><span>연차사용대장</span><i class="nbadge" id="ibxN" ${inboxCount() ? '' : 'hidden'}>${inboxCount() || ''}</i></a>` : ''}</nav>`;
   for (const g of groups) {
     const list = S.data.sheets.filter(s => s.group === g);
     h += `<div class="nav-group"><div class="nav-head"><span><i class="dot" style="background:${g === '인사' ? 'var(--hr)' : 'var(--ga)'}"></i>${g}</span>${S.editMode ? `<button class="btn small" data-add-sheet="${g}">+ 추가</button>` : `<span>${list.length}</span>`}</div><nav class="nav">`;
@@ -458,6 +458,7 @@ function renderHome() {
     <section class="hero"><div class="date">${today.toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })}</div>
       <h1>${esc(d.title || '인사총무 인수인계')}</h1><div class="md">${md(d.intro)}</div>
       ${S.editMode ? '<p><button class="btn small" id="editIntro">소개 편집</button></p>' : ''}</section>
+    ${inboxHtml()}
     <div class="grid2">
       <div class="card"><h2>월간 업무 흐름 <span class="count">${d.schedule.length}건</span>${S.editMode ? '<button class="btn small" id="editSched">편집</button>' : ''}</h2>
         <ul class="timeline">${periods.map(p => d.schedule.filter(x => x.period === p).map((x, i) => `<li><span class="when">${i ? '' : esc(p)}</span><a href="#/s/${esc(x.sheet)}">${esc(x.task)}</a></li>`).join('')).join('')}</ul></div>
@@ -473,6 +474,7 @@ function renderHome() {
     <div class="home-sec-title">인사</div><div class="tiles">${d.sheets.filter(s => s.group === '인사').map(tile).join('')}</div>
     <div class="home-sec-title">총무</div><div class="tiles">${d.sheets.filter(s => s.group === '총무').map(tile).join('')}</div>
   </div>`;
+  drawInbox();
   $$('[data-check]').forEach(cb => cb.onchange = () => { const c = d.checklist.find(x => x.id === cb.dataset.check); c.done = cb.checked; markDirty(`체크리스트 ${cb.checked ? '완료' : '해제'}: ${c.text}`); renderHome(); });
   $$('[data-rmcheck]').forEach(b => b.onclick = () => { const c = d.checklist.find(x => x.id === b.dataset.rmcheck); d.checklist = d.checklist.filter(x => x !== c); markDirty(`체크리스트 삭제: ${c.text}`); renderHome(); });
   const ac = $('#addCheck'); if (ac) ac.onclick = () => promptModal('체크리스트 항목 추가', '할 일', '', v => { d.checklist.push({ id: uid(), text: v, done: false }); markDirty(`체크리스트 추가: ${v}`); renderHome(); });
@@ -1542,14 +1544,14 @@ function renderLedger(year, tab, keep) {
   const es = (S.data.leaves || []).filter(e => e.dates[0].startsWith(year));
   if (!t) { $('#view').innerHTML = `<div class="wrap"><div class="crumbs"><a href="#/">홈</a> / <a href="#/s/attendance">근태</a></div><div class="page-head"><h1>${title}${bookBtns('')}</h1></div><section class="section"><h2>${year}년 연차사용대장 파일이 필요합니다</h2><div class="md"><p>${es.length ? `휴가 기록 ${es.length}건은 보관되어 있습니다. ` : ''}${year}년 대장 엑셀(.xlsx, .xlsb)을 올리면 바로 채웁니다.</p></div></section></div>`; if ($('#bkPick')) $('#bkPick').onclick = pickBooks; return; }
   return bookPage(title, async () => {
-    const { b, A, info, orphan, left } = await buildLeave(year), cur = m ? `${m}월` : A.s1, list = es.filter(e => !m || e.dates.some(d => +d.slice(5, 7) === m)).sort((x, y) => x.dates[0] < y.dates[0] ? 1 : x.dates[0] > y.dates[0] ? -1 : 0), SRC = { att: '근태', excel: '엑셀', manual: '직접 등록' };
+    const { b, A, info, orphan, left } = await buildLeave(year), cur = m ? `${m}월` : A.s1, list = es.filter(e => !m || e.dates.some(d => +d.slice(5, 7) === m)).sort((x, y) => x.dates[0] < y.dates[0] ? 1 : x.dates[0] > y.dates[0] ? -1 : 0), SRC = { att: '근태', excel: '엑셀', manual: '직접 등록', dooray: '두레이' };
     const opt = m ? { fx: freezeCol() ? 3 : 0, fy: 5, cell: (ref, r, c, v) => { const o = info[cur + '!' + ref]; return o ? { click: canEdit() || !!o.e, label: `${o.name} ${mdw(o.iso)} ${v || '비어 있음'}`, tip: holidayOf(o.iso) } : null; } } : freezeCol() ? {} : { fx: 0 };
-    return { html: `<div class="page-head"><h1>${title}${bookBtns(`${canEdit() ? '<button class="btn small" id="lgAdd">+ 휴가 등록</button>' : ''}<button class="btn small primary" id="bkDown">⬇ 엑셀 내려받기</button>`)}</h1><p class="summary">근태현황의 휴가가 자동으로 들어옵니다. 근태에 없는 휴가나 사진실장 휴가는 직접 등록하세요.</p></div>${warnBar()}
+    return { html: `<div class="page-head"><h1>${title}${bookBtns(`${canEdit() ? '<button class="btn small" id="lgAdd">+ 휴가 등록</button>' : ''}<button class="btn small primary" id="bkDown">⬇ 엑셀 내려받기</button>`)}</h1><p class="summary">근태현황의 휴가가 자동으로 들어옵니다. 근태에 없는 휴가나 사진실장 휴가는 직접 등록하세요.</p></div>${warnBar()}${inboxHtml()}
       ${orphan.length ? `<div class="warn-banner">대장에 이름이 없어 표와 엑셀에 들어가지 못한 직원: ${esc(orphan.join(', '))}</div>` : ''}${HOLIDAYS[year] ? '' : `<div class="warn-banner">${year}년 공휴일 정보가 없어, 직접 등록할 때 주말만 제외합니다.</div>`}
       ${ys.length > 1 ? `<nav class="toc lgtabs">${ys.map(y => `<a href="#/ledger/${y}" class="${y === year ? 'on' : ''}">${y}년</a>`).join('')}</nav>` : ''}<nav class="toc lgtabs sub"><a href="#/ledger/${year}" class="${m ? '' : 'on'}">연차사용내역</a>${Array.from({ length: 12 }, (_, i) => `<a href="#/ledger/${year}/${i + 1}" class="${m === i + 1 ? 'on' : ''}">${i + 1}월</a>`).join('')}</nav>
       <div class="xlwrap" tabindex="0" role="region" aria-label="${cur} 표">${b.html(cur, opt)}</div>${unsupNote(b, cur)}${m && canEdit() ? '<p class="fine">빈 칸을 누르면 등록하고, 휴가를 누르면 내용을 보거나 지울 수 있습니다.</p>' : ''}
       <section class="section"><h2>${m ? m + '월 ' : ''}휴가 기록 <span class="fine">${list.length}건</span></h2>${list.length ? `<div class="tbl md"><table><thead><tr><th>직원</th><th>종류</th><th>날짜</th><th>들어온 곳</th><th>문서번호</th><th>메모</th></tr></thead><tbody>${list.map(e => `<tr><td><b>${esc(e.name)}</b></td><td>${esc(e.type)}</td><td>${esc(shortDates(e.dates))}</td><td>${SRC[e.src] || ''}</td><td>${esc(e.doc || '')}</td><td>${esc(e.note || '')}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">기록된 휴가가 없습니다.</p>'}</section>`,
-    wire: () => { const redo = () => renderLedger(year, tab, true); $('#bkDown').onclick = e => saveBook(b, t.name, e.currentTarget); if ($('#lgAdd')) $('#lgAdd').onclick = () => entryModal({}, year, A, left, redo); $$('.xl [data-ref]').forEach(x => x.onclick = () => { const o = info[cur + '!' + x.dataset.ref]; o.e ? entryInfo(o.e, o.iso, redo) : entryModal({ name: o.name, from: o.iso, to: o.iso }, year, A, left, redo); }); } };
+    wire: () => { drawInbox(); const redo = () => renderLedger(year, tab, true); $('#bkDown').onclick = e => saveBook(b, t.name, e.currentTarget); if ($('#lgAdd')) $('#lgAdd').onclick = () => entryModal({}, year, A, left, redo); $$('.xl [data-ref]').forEach(x => x.onclick = () => { const o = info[cur + '!' + x.dataset.ref]; o.e ? entryInfo(o.e, o.iso, redo) : entryModal({ name: o.name, from: o.iso, to: o.iso }, year, A, left, redo); }); } };
   }, keep);
 }
 function entryInfo(e, date, redo) {
@@ -1588,10 +1590,66 @@ function entryModal(p, year, A, left, redo) {
     const calc = () => { const r = planEntry(year, q('enName').value, q('enType').value, q('enFrom').value, q('enTo').value), doc = q('enDoc').value.trim(), same = doc && S.data.leaves.find(e => e.doc === doc); if (!r.error && same) r.error = `문서번호 ${doc}는 이미 등록되어 있습니다 (${same.name} ${shortDates(same.dates)}).`; return r; };
     const show = () => { const r = calc(), el = q('enPlan'), blank = !q('enName').value || !q('enType').value || !q('enFrom').value || !q('enTo').value; el.className = 'en-plan' + (r.error && !blank ? ' bad' : ''); if (r.error) { el.textContent = blank ? '' : r.error; return; } const now = left(q('enName').value), use = q('enType').value === '연차' ? r.dates.length : q('enType').value === '반차' ? r.dates.length / 2 : 0, l = typeof now === 'number' ? now - use : null; el.innerHTML = `기록할 날짜: <b>${esc(r.dates.map(mdw).join(', '))}</b>${r.off.length ? `<br>제외: ${esc(r.off.map(d => `${mdw(d)} ${offReason(d)}`).join(', '))}` : ''}${l == null ? '' : `<br>등록 후 잔여 연차 <b class="${l < 0 ? 'bad' : ''}">${l}일</b>${l < 0 ? ' — 사용가능 연차를 넘습니다' : ''}`}`; };
     q('enMail').oninput = () => { const t = q('enMail').value.trim(), w = q('enWarn'); if (!t) { w.hidden = true; return; } const o = parseLeaveMail(t); if (o.name && !A.staff[o.name]) { o.warn = `${o.name} 님은 대장 명단에 없습니다.`; o.name = ''; } q('enName').value = o.name; q('enType').value = o.type; q('enFrom').value = o.from; q('enTo').value = o.to; if (o.doc) q('enDoc').value = o.doc; if (!o.type && !o.warn) o.warn = '휴가 종류를 읽지 못했습니다. 직접 골라 주세요.'; w.textContent = o.warn; w.hidden = !o.warn; show(); };
-    q('enFrom').onchange = () => { if (!q('enTo').value || q('enTo').value < q('enFrom').value) q('enTo').value = q('enFrom').value; show(); }; ['enName', 'enType', 'enTo'].forEach(i => q(i).onchange = show); q('enDoc').oninput = show; show(); box.querySelector('[data-x]').onclick = close;
-    box.querySelector('[data-ok]').onclick = () => { const r = calc(); if (r.error) { q('enPlan').className = 'en-plan bad'; q('enPlan').textContent = r.error; return; } const e = { id: uid(), name: q('enName').value, type: q('enType').value, dates: r.dates, doc: q('enDoc').value.trim(), note: q('enNote').value.trim(), src: 'manual', at: nowIso(), by: S.me.name || S.me.id }; close(); bk().leaves.push(e); markDirty(`연차대장 등록: ${e.name} ${e.type} ${shortDates(e.dates)}`); redo(); };
+    q('enFrom').onchange = () => { if (!q('enTo').value || q('enTo').value < q('enFrom').value) q('enTo').value = q('enFrom').value; show(); }; ['enName', 'enType', 'enTo'].forEach(i => q(i).onchange = show); q('enDoc').oninput = show; if (p.mail) { q('enMail').value = p.mail; q('enMail').oninput(); } show(); box.querySelector('[data-x]').onclick = close;
+    box.querySelector('[data-ok]').onclick = () => { const r = calc(); if (r.error) { q('enPlan').className = 'en-plan bad'; q('enPlan').textContent = r.error; return; } const e = { id: uid(), name: q('enName').value, type: q('enType').value, dates: r.dates, doc: q('enDoc').value.trim(), note: q('enNote').value.trim(), src: p.src || 'manual', at: nowIso(), by: S.me.name || S.me.id }; close(); bk().leaves.push(e); if (p.done) p.done(); markDirty(`연차대장 등록: ${e.name} ${e.type} ${shortDates(e.dates)}`); redo(); };
   });
 }
+
+// ───────────── 두레이 휴가 신청함 ─────────────
+// GitHub Actions(tools/dooray-leave.mjs)가 두레이 업무 제목을 공개키로 잠가 dooray/inbox.json에 둔다.
+// 여는 개인키는 금고(S.data.inbox)에만 있다. 이름·날짜는 확인 후에만 대장에 들어간다.
+const IBX = { items: null, err: '', run: null, busy: false, at: 0 }, RSA = { name: 'RSA-OAEP', modulusLength: 3072, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' };
+const canInbox = () => canSeeBooks() && canEdit();
+async function newInboxKeys() { const k = await subtle.generateKey(RSA, true, ['encrypt', 'decrypt']); return { pub: b64.to(await subtle.exportKey('spki', k.publicKey)), priv: b64.to(await subtle.exportKey('pkcs8', k.privateKey)) }; }
+const pubFile = pub => enc.encode(JSON.stringify({ v: 1, spki: pub }) + '\n');
+async function openInboxFile(f, priv) {
+  const key = await subtle.importKey('pkcs8', b64.from(priv), RSA, false, ['decrypt']), raw = await subtle.decrypt({ name: 'RSA-OAEP' }, key, b64.from(f.k)), aes = await subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
+  const o = JSON.parse(dec.decode(await aesDec(aes, b64.from(f.iv), b64.from(f.ct), 'hrv-inbox'))); return (o.items || []).map(x => ({ i: String(x.i), s: String(x.s || ''), t: String(x.t || '') }));
+}
+const ghJson = f => JSON.parse(dec.decode(b64.from(f.content.replace(/\n/g, ''))));
+async function putPub() { const f = await ghGetFile('dooray/pub.json'); if (f && ghJson(f).spki === S.data.inbox.pub) return false; await ghPut('dooray/pub.json', pubFile(S.data.inbox.pub), f && f.sha, 'dooray: 공개키'); return true; }
+async function loadInbox() {
+  if (!canInbox() || !ghReady() || !S.data.inbox || IBX.busy) return; IBX.busy = true; IBX.err = ''; drawInbox();
+  try {
+    const fresh = isAdmin() && await putPub(), f = await ghGetFile('dooray/inbox.json');
+    if (!f) IBX.items = []; else { try { IBX.items = await openInboxFile(ghJson(f), S.data.inbox.priv); } catch (e) { console.warn(e); IBX.items = []; IBX.err = fresh ? '' : '휴가 신청함의 암호를 열지 못했습니다. 다음 자동 확인 때 새로 만들어집니다.'; } }
+    try { const g = gh(), r = await fetch(`https://api.github.com/repos/${encodeURIComponent(g.owner)}/${encodeURIComponent(g.repo)}/actions/workflows/dooray-leave.yml/runs?per_page=1`, { cache: 'no-store' }), x = r.ok && (await r.json()).workflow_runs[0]; IBX.run = x ? { at: x.updated_at, st: x.status, ok: x.conclusion === 'success', url: x.html_url } : null; } catch { IBX.run = null; }
+  } catch (e) { console.warn(e); IBX.err = '휴가 신청함을 불러오지 못했습니다: ' + e.message; }
+  IBX.busy = false; IBX.at = Date.now(); drawInbox();
+}
+function inboxList() { // 같은 문서의 알림·완료 메일은 한 건으로 묶는다
+  const box = S.data.inbox || {}, done = box.done || {}, docs = new Set((S.data.leaves || []).map(e => e.doc).filter(Boolean)), G = new Map(), wait = [], skip = [];
+  const all = (IBX.items || []).map(x => ({ ...x, p: parseLeaveMail(x.s), end: /수신 문서 완료/.test(x.s) })), first = all.filter(x => !x.end), same = (a, b) => a.p.from && a.p.from === b.p.from && a.p.to === b.p.to && a.p.type === b.p.type;
+  for (const x of all) { if (x.end && !x.p.doc && first.some(y => same(x, y))) continue; const k = x.p.doc || x.i; (G.get(k) || G.set(k, []).get(k)).push(x); }
+  for (const [k, xs] of G) { const m = xs.find(x => !x.end) || xs[0], st = xs.map(x => done[x.i]).find(Boolean), o = { ...m, ids: xs.map(x => x.i), st }; if (st && st.s === 'skip') skip.push(o); else if (!st && !docs.has(k)) wait.push(o); }
+  const by = (a, b) => a.t < b.t ? -1 : 1; return { wait: wait.sort(by), skip: skip.sort(by).reverse() };
+}
+const inboxCount = () => canInbox() && S.data.inbox && IBX.items ? inboxList().wait.length : 0;
+function markInbox(o, s) { const b = S.data.inbox; b.done = b.done || {}; for (const i of o.ids) { if (s) b.done[i] = { s, at: nowIso(), by: S.me.name || S.me.id }; else delete b.done[i]; } }
+const inboxHtml = () => canInbox() ? '<section class="card ibx" id="ibx" aria-live="polite"></section>' : '';
+function drawInbox() {
+  const n = inboxCount(), bd = $('#ibxN'); if (bd) { bd.textContent = n || ''; bd.hidden = !n; }
+  const el = $('#ibx'); if (!el) return;
+  if (!S.data.inbox) { el.innerHTML = isAdmin() ? `<h2>두레이 휴가 신청 자동 연결</h2><p>두레이 업무로 들어온 휴가 신청을 이곳에 모아 보여 줍니다. 처음 한 번만 켜 주세요.</p><p><button class="btn primary" id="ibxOn">연결 켜기</button></p>` : ''; el.hidden = !isAdmin(); if ($('#ibxOn')) $('#ibxOn').onclick = turnOnInbox; return; }
+  const { wait, skip } = inboxList(), r = IBX.run, when = !ghReady() ? 'GitHub 연결이 필요합니다.' : IBX.busy ? '확인하는 중…' : r ? (r.st !== 'completed' ? '두레이를 확인하는 중입니다.' : r.ok ? `두레이 확인: ${esc(fmtDate(r.at))}` : `<span class="bad">두레이를 읽지 못했습니다 (${esc(fmtDate(r.at))}). 두레이 토큰이 만료되었거나 삭제되지 않았는지 확인해 주세요.</span>`) : '아직 두레이를 확인한 기록이 없습니다.';
+  const row = (o, i, k) => { const p = o.p, d = p.from ? shortDates(datesBetween(p.from, p.to)) : '날짜 확인 필요'; return `<li><div><b>${esc(p.name || '이름 확인 필요')}</b> ${esc(p.type || '종류 확인 필요')} · ${esc(d)}<small>${esc(o.s)}<br>${esc(fmtDate(o.t))} 접수${k ? ` · ${esc(o.st.by)} 제외` : ''}</small></div><span class="ibx-b">${k ? `<button class="btn small" data-back="${i}">되돌리기</button>` : `<button class="btn small primary" data-add="${i}">등록</button><button class="btn small" data-skip="${i}">제외</button>`}</span></li>`; };
+  el.hidden = false; el.innerHTML = `<h2>새 휴가 신청 <span class="count">${IBX.items ? `${wait.length}건` : ''}</span><button class="btn small" id="ibxRe" ${IBX.busy ? 'disabled' : ''}>새로고침</button></h2>${IBX.err ? `<p class="bad">${esc(IBX.err)}</p>` : ''}${wait.length ? `<ul>${wait.map((o, i) => row(o, i)).join('')}</ul>` : IBX.items && !IBX.err ? '<p class="muted">등록할 휴가 신청이 없습니다.</p>' : ''}
+    ${skip.length ? `<details><summary>제외한 신청 ${skip.length}건</summary><ul>${skip.map((o, i) => row(o, i, 1)).join('')}</ul></details>` : ''}<p class="fine">${when} · 평일 9시~18시에 1시간마다 확인합니다. 반려·취소는 알 수 없으니 확인한 뒤 등록하세요.</p>`;
+  $('#ibxRe').onclick = loadInbox;
+  $$('[data-add]', el).forEach(b => b.onclick = () => addFromInbox(wait[b.dataset.add]));
+  $$('[data-skip]', el).forEach(b => b.onclick = () => { const o = wait[b.dataset.skip]; markInbox(o, 'skip'); markDirty(`휴가 신청 제외: ${o.p.name || '이름 미확인'} ${o.p.from || ''}`.trim()); drawInbox(); });
+  $$('[data-back]', el).forEach(b => b.onclick = () => { const o = skip[b.dataset.back]; markInbox(o, ''); markDirty(`휴가 신청 제외 취소: ${o.p.name || '이름 미확인'} ${o.p.from || ''}`.trim()); drawInbox(); });
+}
+async function addFromInbox(o) {
+  const y = (o.p.from || isoD(new Date())).slice(0, 4), t = ((S.data.books || {}).leave || {})[y]; if (!t) return noticeModal(`${y}년 연차사용대장이 없습니다`, `<p>${y}년 대장 엑셀을 먼저 올려 주세요. <a href="#/s/attendance">근태 페이지</a>에서 올릴 수 있습니다.</p>`);
+  try { const { A, left } = await buildLeave(y); entryModal({ mail: o.s, src: 'dooray', done: () => markInbox(o, 'add') }, y, A, left, () => { drawInbox(); toast('연차사용대장과 근태현황에 등록했습니다.'); if (/^#\/ledger/.test(location.hash)) route(); }); } catch (e) { console.error(e); toast(e.message, true); }
+}
+async function turnOnInbox() {
+  if (!ghReady()) return openGithubHelp(); if (saving) return toast('저장이 끝난 뒤 다시 눌러 주세요', true); const b = $('#ibxOn'); b.disabled = true; b.textContent = '켜는 중…';
+  try { S.data.inbox = { ...await newInboxKeys(), done: {} }; markDirty('두레이 휴가 신청 연결 켜기'); if (!await saveAll()) { delete S.data.inbox; markDirty(); drawInbox(); return; } await loadInbox(); if (!IBX.err) toast('연결했습니다. 1~2분 뒤 새로고침을 눌러 주세요.'); }
+  catch (e) { console.error(e); toast('연결하지 못했습니다: ' + e.message, true); drawInbox(); }
+}
+setInterval(() => { if (S.me && !S.shareId && !document.hidden && S.data.inbox && Date.now() - IBX.at > 15 * 60000) loadInbox(); }, 60000);
 
 // ───────────── 공유 링크 (로그인 없이 한 페이지 열람, 계정 비밀번호 제외) ─────────────
 const SHAREABLE = ['leave'];
@@ -1860,6 +1918,7 @@ async function rotateKeys() {
     const data = JSON.parse(JSON.stringify(S.data));
     if (data.settings.github) delete data.settings.github.token;
     data.keyRotatedAt = nowIso();
+    if (data.inbox) { Object.assign(data.inbox, await newInboxKeys()); files.push({ path: 'dooray/pub.json', bytes: pubFile(data.inbox.pub) }); }
     const temp = [];
     const myBytes = keyBytesFor(NK, S.me.role);
     const users = [await wrapForUserKey(S.me.h, pw, myBytes, S.token)];
@@ -1874,19 +1933,19 @@ async function rotateKeys() {
     const ref = await j(`/git/ref/heads/${branch}`);
     const head = await j(`/git/commits/${ref.object.sha}`);
     const tree = await j(`/git/trees/${head.tree.sha}?recursive=1`);
-    const keep = tree.tree.filter(t => t.type === 'blob' && t.path !== 'vault.json' && !t.path.startsWith('media/')).map(t => ({ path: t.path, mode: t.mode, type: 'blob', sha: t.sha }));
+    const now = new Set(files.map(f => f.path)), keep = tree.tree.filter(t => t.type === 'blob' && !now.has(t.path) && (t.path.startsWith('media/') || (data.inbox && t.path === 'dooray/inbox.json'))).map(t => ({ path: t.path, mode: '100644', type: 'blob', sha: null })); // 안 쓰는 파일은 지운다
     for (let i = 0; i < files.length; i++) {
       status(`업로드 중 ${i + 1}/${files.length}`);
       const bl = await j('/git/blobs', { method: 'POST', body: { content: b64.to(files[i].bytes), encoding: 'base64' } });
       keep.push({ path: files[i].path, mode: '100644', type: 'blob', sha: bl.sha });
     }
-    const nt = await j('/git/trees', { method: 'POST', body: { tree: keep } });
+    const nt = await j('/git/trees', { method: 'POST', body: { base_tree: head.tree.sha, tree: keep } });
     const nc = await j('/git/commits', { method: 'POST', body: { message: '인사총무 인수인계 (보안 키 교체 · 기록 정리)', tree: nt.sha, parents: [] } });
     await j(`/git/refs/heads/${branch}`, { method: 'PATCH', body: { sha: nc.sha, force: true } });
 
     // switch this session to the new key
     await setKeys(myBytes); S.vault = vault; S.data = data; S.saved = JSON.stringify(data); S.pendingMedia.clear();
-    localStorage.removeItem(DKEY); persistSession(); markDirty();
+    localStorage.removeItem(DKEY); persistSession(); markDirty(); IBX.items = data.inbox ? [] : null;
     await new Promise(res => modal(`<h2>보안 키 교체 완료</h2>
       <p>새 키로 모두 다시 잠그고, 저장소 기록을 현재 상태 하나로 정리했습니다.</p>
       <p><b>이제 꼭 해 주세요:</b> 기존 GitHub 토큰을 삭제하고, 새 토큰을 만들어 이 설정 화면에 다시 등록하세요. 기존 토큰은 예전 기록에서 읽혔을 수 있습니다.</p>
@@ -1896,7 +1955,7 @@ async function rotateKeys() {
     renderSettings();
   } catch (e) {
     console.error(e);
-    toast('키 교체 실패: ' + e.message + ' — 저장소는 바뀌지 않았습니다', true);
+    if (/403|404/.test(e.message)) noticeModal('키 교체를 마치지 못했습니다', `<p>저장소는 바뀌지 않았습니다. (${esc(e.message)})</p><p>GitHub 토큰에 <b>Workflows: Read and write</b> 권한이 필요할 수 있습니다. 이 권한을 넣은 토큰을 설정에 등록한 뒤 다시 실행해 주세요.</p>`); else toast('키 교체 실패: ' + e.message + ' — 저장소는 바뀌지 않았습니다', true);
     btn.disabled = false; btn.textContent = '보안 키 교체 실행';
   }
 }
@@ -1905,7 +1964,7 @@ function genPw() { const a = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ2345
 // ───────────── boot ─────────────
 async function showApp() {
   $('#login').hidden = true; $('#app').hidden = false;
-  renderUser(); route();
+  renderUser(); route(); loadInbox();
   if (S.migrated) { S.migrated = false; if (ghReady()) markDirty('보안 구조 업데이트 (토큰 개인 보관 · 변경 이력 분리)'); }
   // offer draft restore
   try {
