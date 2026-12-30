@@ -67,7 +67,7 @@ const keysFor = role => keyBytesFor(S.keySet, role);
 function redact(data) { // the copy guests (열람자) receive: no account passwords, no settings
   const c = JSON.parse(JSON.stringify(data));
   for (const sh of c.sheets) for (const sec of sh.sections) sec.secrets = (sec.secrets || []).map(k => ({ ...k, pw: k.pw ? '' : '', hidden: !!k.pw }));
-  c.history = []; delete c.shares;
+  c.history = []; delete c.shares; delete c.books; delete c.att; delete c.leaves; // 근태·휴가 자료는 열람자에게 주지 않는다
   c.settings = { github: { owner: (c.settings.github || {}).owner, repo: (c.settings.github || {}).repo, branch: (c.settings.github || {}).branch } };
   return c;
 }
@@ -388,7 +388,7 @@ function sheetById(id) { return S.data.sheets.find(s => s.id === id); }
 function renderSidebar() {
   const groups = ['인사', '총무'];
   const route = location.hash;
-  let h = `<nav class="nav nav-home"><a href="#/" class="${route === '' || route === '#/' ? 'active' : ''}"><span>홈 · 월간 흐름</span></a></nav>`;
+  let h = `<nav class="nav nav-home"><a href="#/" class="${route === '' || route === '#/' ? 'active' : ''}"><span>홈 · 월간 흐름</span></a>${canSeeBooks() ? `<a href="#/att" class="${route.startsWith('#/att') ? 'active' : ''}"><span>월 근태현황</span></a><a href="#/ledger" class="${route.startsWith('#/ledger') ? 'active' : ''}"><span>연차사용대장</span></a>` : ''}</nav>`;
   for (const g of groups) {
     const list = S.data.sheets.filter(s => s.group === g);
     h += `<div class="nav-group"><div class="nav-head"><span><i class="dot" style="background:${g === '인사' ? 'var(--hr)' : 'var(--ga)'}"></i>${g}</span>${S.editMode ? `<button class="btn small" data-add-sheet="${g}">+ 추가</button>` : `<span>${list.length}</span>`}</div><nav class="nav">`;
@@ -416,6 +416,9 @@ function route() {
   let m;
   if ((m = hash.match(/^\/s\/([^/?#]+)(?:\/(.+))?/))) renderSheet(decodeURIComponent(m[1]), m[2]);
   else if (hash.startsWith('/search')) renderSearch(decodeURIComponent((hash.split('q=')[1] || '')));
+  else if (hash === '/att') { const ms = attMonths(), now = isoD(new Date()).slice(0, 7), to = ms.includes(now) ? now : ms.filter(x => x < now).pop() || ms[0]; canSeeBooks() && to ? location.replace('#/att/' + to) : canSeeBooks() ? location.replace('#/s/attendance') : denyBooks(); }
+  else if ((m = hash.match(/^\/att\/(\d{4}-\d{2})(?:\/(\d{1,2}))?$/))) { renderAtt(m[1], m[2]); m = null; }
+  else if ((m = hash.match(/^\/ledger(?:\/(\d{4})(?:\/(\d{1,2}))?)?$/))) { renderLedger(m[1], m[2]); m = null; }
   else if (hash === '/history') canSeeHistory() ? renderHistory() : ($('#view').innerHTML = '<div class="wrap"><div class="page-head"><h1>접근 권한이 없습니다</h1><p class="summary">변경 이력은 관리자·편집자만 볼 수 있습니다. <a href="#/">홈으로</a></p></div></div>');
   else if (hash === '/settings') canOpenSettings() ? renderSettings() : ($('#view').innerHTML = '<div class="wrap"><div class="page-head"><h1>접근 권한이 없습니다</h1><p class="summary">설정은 관리자·편집자만 열 수 있습니다. 비밀번호 변경은 관리자에게 요청해 주세요. <a href="#/">홈으로</a></p></div></div>');
   else renderHome();
@@ -551,13 +554,14 @@ function renderSheet(id, anchor) {
       ${s.summary ? `<p class="summary">${esc(s.summary)}</p>` : ''}
       <div class="chips"><span class="chip ${s.group === '총무' ? 'ga' : ''}">${esc(s.group)}</span>${s.cycle ? `<span class="chip cycle">🗓 ${esc(s.cycle)}</span>` : ''}</div></div>
     ${s.sections.length > 2 ? `<nav class="toc">${s.sections.map(x => `<a href="#/s/${esc(s.id)}/${esc(x.id)}" class="${x.kind === 'memo' ? 'memo' : ''}">${esc(x.title)}</a>`).join('')}</nav>` : ''}
-    ${s.id === 'attendance' ? attendanceCalcHtml() : ''}
+    ${s.id === 'attendance' ? booksPanel() + attendanceCalcHtml() : ''}
+    ${s.id === 'leave' && canSeeBooks() ? '<p><a class="btn small" href="#/ledger">연차사용대장 열기 →</a></p>' : ''}
     ${s.id === 'leave' ? leaveCalcHtml() : ''}
     <div id="secs">${secs}</div>
     ${S.editMode ? `<div class="add-sec"><button class="btn" data-add="step">+ 절차 섹션</button><button class="btn" data-add="info">+ 참고 섹션</button><button class="btn" data-add="memo">+ 메모 섹션</button></div>` : ''}
   </div>`;
   wireCommon($('#view'));
-  if (s.id === 'attendance') wireAttendanceCalc();
+  if (s.id === 'attendance') { wireBooksPanel(); wireAttendanceCalc(); }
   if (s.id === 'leave') wireLeaveCalc();
   if (anchor) { const el = document.getElementById('sec-' + anchor); el && el.scrollIntoView({ block: 'start' }); }
   $$('#view .toc a').forEach(a => a.onclick = e => { e.preventDefault(); const el = document.getElementById('sec-' + a.getAttribute('href').split('/').pop()); el && el.scrollIntoView({ behavior: 'smooth', block: 'start' }); });
@@ -797,6 +801,585 @@ function wireLeaveCalc() {
       <p class="fine">월차 발생일: ${P.monthly.map(d => ymd(d).slice(5)).join(', ')} (9번째 ${ymd(P.nineAt)}까지 발생분이 '최초 9개'). 1주년(${ymd(P.anniv)}) 이후의 비례 연차와 다음 해 기본 연차는 다른 직원과 같이 7월 초 1차·10월 2차 촉진 대상입니다.</p>`;
   };
   ['input', 'change'].forEach(ev => ['#lvHire', '#lvYear', '#lvRound'].forEach(id => $(id).addEventListener(ev, run)));
+}
+
+// ───────────── 엑셀 엔진: 원본 .xlsx를 열어 값만 채우고, 수식을 계산해 화면에 같은 모양으로 그린 뒤 다시 저장 ─────────────
+const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+const crc32 = u => { let c = 0xffffffff; for (let i = 0; i < u.length; i++) c = CRC[(c ^ u[i]) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+const pipeBytes = async (u, s) => new Uint8Array(await new Response(new Blob([u]).stream().pipeThrough(s)).arrayBuffer());
+function zipOpen(u) {
+  const v = new DataView(u.buffer, u.byteOffset, u.byteLength); let e = u.length - 22;
+  while (e >= 0 && v.getUint32(e, true) !== 0x06054b50) e--;
+  if (e < 0) throw new Error('엑셀(.xlsx) 파일이 아닙니다. .xls나 .xlsb 파일은 엑셀에서 .xlsx로 저장한 뒤 올려 주세요');
+  let p = v.getUint32(e + 16, true); const n = v.getUint16(e + 10, true), list = [];
+  for (let i = 0; i < n; i++) {
+    if (v.getUint32(p, true) !== 0x02014b50) throw new Error('엑셀 파일이 손상되었습니다');
+    const nl = v.getUint16(p + 28, true), xl = v.getUint16(p + 30, true), cl = v.getUint16(p + 32, true), lo = v.getUint32(p + 42, true), cs = v.getUint32(p + 20, true);
+    const start = lo + 30 + v.getUint16(lo + 26, true) + v.getUint16(lo + 28, true);
+    list.push({ name: dec.decode(u.subarray(p + 46, p + 46 + nl)), method: v.getUint16(p + 10, true), time: v.getUint32(p + 12, true), crc: v.getUint32(p + 16, true), size: v.getUint32(p + 24, true), raw: u.subarray(start, start + cs) });
+    p += 46 + nl + xl + cl;
+  }
+  return list;
+}
+async function zipText(list, name) { const f = list.find(x => x.name === name); if (!f) return null; return dec.decode(f.method === 8 ? await pipeBytes(f.raw, new DecompressionStream('deflate-raw')) : f.raw); }
+async function zipSet(list, name, text) { const i = list.findIndex(x => x.name === name), b = enc.encode(text); list[i] = { ...list[i], crc: crc32(b), size: b.length, method: 8, raw: await pipeBytes(b, new CompressionStream('deflate-raw')) }; }
+function zipSave(list) {
+  const parts = [], cds = []; let off = 0;
+  for (const f of list) {
+    const nm = enc.encode(f.name), h = new DataView(new ArrayBuffer(30)), c = new DataView(new ArrayBuffer(46));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x800, true); h.setUint16(8, f.method, true); h.setUint32(10, f.time, true); h.setUint32(14, f.crc, true); h.setUint32(18, f.raw.length, true); h.setUint32(22, f.size, true); h.setUint16(26, nm.length, true);
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x800, true); c.setUint16(10, f.method, true); c.setUint32(12, f.time, true); c.setUint32(16, f.crc, true); c.setUint32(20, f.raw.length, true); c.setUint32(24, f.size, true); c.setUint16(28, nm.length, true); c.setUint32(42, off, true);
+    parts.push(new Uint8Array(h.buffer), nm, f.raw); cds.push(new Uint8Array(c.buffer), nm); off += 30 + nm.length + f.raw.length;
+  }
+  const cdLen = cds.reduce((a, x) => a + x.length, 0), e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, list.length, true); e.setUint16(10, list.length, true); e.setUint32(12, cdLen, true); e.setUint32(16, off, true);
+  return new Blob([...parts, ...cds, new Uint8Array(e.buffer)], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+}
+
+const colNum = c => { let a = 0; for (const x of c) a = a * 26 + x.charCodeAt(0) - 64; return a; };
+const colName = n => { let s = ''; while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = (n - 1 - r) / 26; } return s; };
+const splitRef = ref => { const m = ref.match(/^([A-Z]+)(\d+)$/); return [+m[2], colNum(m[1])]; };
+const unxml = s => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(+n)).replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16))).replace(/&amp;/g, '&');
+const toXml = s => String(s).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const serialOf = (y, m, d) => Math.round(Date.UTC(y, m - 1, d) / 864e5) + 25569;
+const serialDate = n => new Date(Math.round((n - 25569) * 86400) * 1000); // UTC 기준으로 읽는다
+const serialIso = n => serialDate(Math.floor(n)).toISOString().slice(0, 10);
+class XErr { constructor(c) { this.c = c; } }
+const isErr = v => v instanceof XErr;
+
+// ── 수식 해석
+const FCACHE = new Map();
+function parseFormula(src) {
+  if (FCACHE.has(src)) return FCACHE.get(src);
+  const re = /\s*(?:("(?:[^"]|"")*")|((?:'(?:[^']|'')+'|[A-Za-z0-9_.가-힣]+)!)?(\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?|\$?[A-Z]{1,3}:\$?[A-Z]{1,3})(?![A-Za-z0-9_(])|(\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+)|(#[A-Z0-9\/]+[!?]?)|((?:_xlfn\.)?[A-Z][A-Z0-9.]*)\s*(\()|(TRUE|FALSE)|(<=|>=|<>|[-+*\/^&=<>(),%]))/y;
+  const tk = []; let i = 0; const s = src.trim();
+  while (i < s.length) { re.lastIndex = i; const m = re.exec(s); if (!m) throw new Error('지원하지 않는 수식: ' + src); i = re.lastIndex; if (m[1] != null) tk.push({ k: 's', v: m[1].slice(1, -1).replace(/""/g, '"') }); else if (m[3]) tk.push({ k: 'r', sh: m[2] ? m[2].slice(0, -1).replace(/^'|'$/g, '').replace(/''/g, "'") : null, v: m[3] }); else if (m[4]) tk.push({ k: 'n', v: +m[4] }); else if (m[5]) tk.push({ k: 'e', v: m[5] }); else if (m[6]) tk.push({ k: 'f', v: m[6].replace('_xlfn.', '') }); else if (m[8]) tk.push({ k: 'b', v: m[8] === 'TRUE' }); else tk.push({ k: 'o', v: m[9] }); if (/^\s*$/.test(s.slice(i))) break; }
+  let p = 0; const op = v => tk[p] && tk[p].k === 'o' && tk[p].v === v;
+  const bin = (next, ops) => () => { let a = next(); while (tk[p] && tk[p].k === 'o' && ops.includes(tk[p].v)) { const o = tk[p++].v; a = { t: 'bin', o, a, b: next() }; } return a; };
+  const prim = () => {
+    const t = tk[p++]; if (!t) throw new Error('수식 오류: ' + src);
+    let n;
+    if (t.k === 's' || t.k === 'n' || t.k === 'b') n = { t: 'v', v: t.v }; else if (t.k === 'e') n = { t: 'v', v: new XErr(t.v) };
+    else if (t.k === 'r') { const one = x => { const m = x.match(/^(\$?)([A-Z]+)?(\$?)(\d+)?$/); return { ca: !!m[1], c: colNum(m[2]), ra: !!m[3], r: m[4] ? +m[4] : 0 }; }; const [a, b] = t.v.split(':'); n = { t: 'ref', sh: t.sh, a: one(a), b: b ? one(b) : null }; }
+    else if (t.k === 'f') { const args = []; if (op(')')) p++; else for (;;) { args.push(op(',') || op(')') ? { t: 'v', v: null } : cmp()); if (op(',')) { p++; continue; } if (op(')')) { p++; break; } throw new Error('수식 오류: ' + src); } n = { t: 'fn', f: t.v, args }; }
+    else if (t.v === '(') { n = cmp(); if (!op(')')) throw new Error('수식 오류: ' + src); p++; }
+    else if (t.v === '-' || t.v === '+') return { t: 'neg', s: t.v === '-' ? -1 : 1, a: prim() };
+    else throw new Error('수식 오류: ' + src);
+    while (op('%')) { p++; n = { t: 'bin', o: '/', a: n, b: { t: 'v', v: 100 } }; }
+    return n;
+  };
+  const pow = bin(prim, ['^']), mul = bin(pow, ['*', '/']), add = bin(mul, ['+', '-']), cat = bin(add, ['&']), cmp = bin(cat, ['=', '<', '>', '<=', '>=', '<>']);
+  const r = cmp(); if (p < tk.length) throw new Error('수식 오류: ' + src);
+  FCACHE.set(src, r); return r;
+}
+function textNum(s) { // 엑셀처럼 "09:13", "2024-01-01" 같은 글자를 숫자로
+  s = String(s).trim(); let m;
+  if (/^[-+]?(\d+\.?\d*|\.\d+)$/.test(s)) return +s;
+  if ((m = s.match(/^(\d+):(\d{2})(?::(\d{2}))?$/))) return (+m[1] * 3600 + +m[2] * 60 + +(m[3] || 0)) / 86400;
+  if ((m = s.match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/))) return serialOf(+m[1], +m[2], +m[3]) + (+(m[4] || 0) * 3600 + +(m[5] || 0) * 60 + +(m[6] || 0)) / 86400;
+  return NaN;
+}
+const N = v => { if (isErr(v)) throw v; if (v == null || v === '') { if (v === '') throw new XErr('#VALUE!'); return 0; } if (typeof v === 'number') return v; if (typeof v === 'boolean') return +v; const n = textNum(v); if (isNaN(n)) throw new XErr('#VALUE!'); return n; };
+const T = v => { if (isErr(v)) throw v; return v == null ? '' : typeof v === 'boolean' ? (v ? 'TRUE' : 'FALSE') : String(typeof v === 'number' ? +v.toPrecision(15) : v); };
+function criteria(c) { // COUNTIF·SUMIF 조건
+  if (typeof c === 'number') return v => typeof v === 'number' && Math.abs(v - c) < 1e-12;
+  const m = String(c ?? '').match(/^(<=|>=|<>|=|<|>)?([\s\S]*)$/), o = m[1] || '=', n = m[2] === '' ? NaN : textNum(m[2]);
+  if (!isNaN(n)) return v => { const x = typeof v === 'number' ? v : NaN; if (isNaN(x)) return o === '<>'; const d = Math.abs(x - n) < 1e-12; return o === '=' ? d : o === '<>' ? !d : o === '<' ? x < n && !d : o === '>' ? x > n && !d : o === '<=' ? x < n || d : x > n || d; };
+  const re = new RegExp('^' + m[2].replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[\\s\\S]*').replace(/\?/g, '[\\s\\S]') + '$', 'i');
+  return v => { const hit = typeof v === 'string' && re.test(v); return o === '<>' ? !hit : hit; };
+}
+class Book {
+  static async open(bytes) {
+    const b = new Book(); b.zip = zipOpen(bytes); b.sheets = {}; b.order = []; b.edits = new Map(); b.memo = new Map();
+    const P = s => new DOMParser().parseFromString(s, 'application/xml');
+    const wbt = await zipText(b.zip, 'xl/workbook.xml'); if (!wbt) throw new Error('엑셀 파일이 아닙니다');
+    const rel = {}; for (const r of P(await zipText(b.zip, 'xl/_rels/workbook.xml.rels')).getElementsByTagName('Relationship')) rel[r.getAttribute('Id')] = r.getAttribute('Target').replace(/^\/xl\/|^\//, '');
+    const st = await zipText(b.zip, 'xl/sharedStrings.xml');
+    b.sst = st ? [...P(st).getElementsByTagName('si')].map(si => [...si.getElementsByTagName('t')].filter(t => t.parentNode.nodeName !== 'rPh').map(t => t.textContent).join('')) : [];
+    b.sstIdx = new Map(); b.sst.forEach((s, i) => b.sstIdx.has(s) || b.sstIdx.set(s, i));
+    for (const s of P(wbt).getElementsByTagName('sheet')) { const path = 'xl/' + rel[s.getAttribute('r:id')], xml = await zipText(b.zip, path); if (!xml || !/<sheetData/.test(xml)) continue; const name = s.getAttribute('name'); b.sheets[name] = { name, path, xml, ...b.parseCells(xml) }; b.order.push(name); }
+    b.stylesXml = await zipText(b.zip, 'xl/styles.xml'); b.themeXml = await zipText(b.zip, 'xl/theme/theme1.xml');
+    return b;
+  }
+  parseCells(xml) {
+    const cells = new Map(), shared = {}, re = /<c r="([A-Z]+)(\d+)"([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g; let x, maxR = 0, maxC = 0, rows0 = 0;
+    while ((x = re.exec(xml))) {
+      const r = +x[2], c = colNum(x[1]), inner = x[4] || '', t = (x[3].match(/ t="([^"]+)"/) || [])[1], cell = { r, c, s: +((x[3].match(/ s="(\d+)"/) || [])[1] || 0), v: null, f: null };
+      const v = (inner.match(/<v>([\s\S]*?)<\/v>/) || [])[1], f = inner.match(/<f([^>]*?)(?:\/>|>([\s\S]*?)<\/f>)/);
+      if (t === 's') cell.v = this.sst[+v] ?? ''; else if (t === 'inlineStr') cell.v = unxml([...inner.matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map(y => y[1]).join('')); else if (t === 'str') cell.v = unxml(v || ''); else if (t === 'e') cell.v = new XErr(v); else if (t === 'b') cell.v = v === '1'; else if (v != null && v !== '') cell.v = +v;
+      if (f) { const si = (f[1].match(/ si="(\d+)"/) || [])[1]; if (/t="shared"/.test(f[1])) { if (f[2]) shared[si] = { f: unxml(f[2]), r, c }; cell.si = si; cell.master = !!f[2]; const m = shared[si]; cell.f = m.f; cell.dr = r - m.r; cell.dc = c - m.c; } else { cell.f = unxml(f[2] || ''); cell.dr = cell.dc = 0; } cell.cache = cell.v; }
+      cells.set(x[1] + r, cell); rows0 = Math.max(rows0, r); if (cell.v != null || cell.f) { maxR = Math.max(maxR, r); maxC = Math.max(maxC, c); }
+    }
+    return { cells, maxR, maxC, rows0 };
+  }
+  raw(sh, ref) { const c = this.sheets[sh].cells.get(ref); return c && !c.f ? c.v : null; }
+  set(sh, ref, v) { // 값 넣기 (null이면 비움). 서식은 그대로
+    const S0 = this.sheets[sh], [r, c] = splitRef(ref); let cell = S0.cells.get(ref);
+    if (cell && cell.f && cell.si != null) throw new Error(`${sh} ${ref}는 묶인 수식이라 바꿀 수 없습니다`);
+    if (!cell) { if (v == null) return; const up = S0.cells.get(colName(c) + (r - 1)); S0.cells.set(ref, cell = { r, c, s: r > S0.rows0 && up ? up.s : 0 }); }
+    if (cell.f) this.dropped = true;
+    cell.v = v; cell.f = null; S0.maxR = Math.max(S0.maxR, r); S0.maxC = Math.max(S0.maxC, c); if (!this.edits.has(sh)) this.edits.set(sh, new Set()); this.edits.get(sh).add(ref); this.memo.clear();
+  }
+  setFormula(sh, ref, f) { const cell = this.sheets[sh].cells.get(ref); cell.f = f; cell.dr = cell.dc = 0; cell.si = null; cell.v = null; if (!this.edits.has(sh)) this.edits.set(sh, new Set()); this.edits.get(sh).add(ref); this.dropped = true; this.memo.clear(); }
+  val(sh, ref) { const [r, c] = splitRef(ref); return this.at(sh, r, c); }
+  at(sh, r, c) {
+    const S0 = this.sheets[sh]; if (!S0) return new XErr('#REF!'); const cell = S0.cells.get(colName(c) + r); if (!cell) return null; if (!cell.f) return cell.v;
+    const k = sh + '!' + r + ',' + c; if (this.memo.has(k)) return this.memo.get(k);
+    this.memo.set(k, new XErr('#REF!')); let v; try { v = this.ev(parseFormula(cell.f), { sh, r, c, dr: cell.dr, dc: cell.dc }); if (v && v.rng) v = this.one(v); if (v == null) v = 0; } catch (e) { if (!isErr(e)) throw e; v = e; }
+    this.memo.set(k, v); return v;
+  }
+  one(v) { return v && v.rng ? this.at(v.sh, v.r1, v.c1) : v; }
+  *each(v) { if (!v || !v.rng) { yield v; return; } const S0 = this.sheets[v.sh]; if (!S0) throw new XErr('#REF!'); for (let r = v.r1; r <= Math.min(v.r2, S0.maxR); r++) for (let c = v.c1; c <= Math.min(v.c2, S0.maxC); c++) yield this.at(v.sh, r, c); }
+  ev(n, x) {
+    if (n.t === 'v') return n.v;
+    if (n.t === 'neg') return n.s * N(this.one(this.ev(n.a, x)));
+    if (n.t === 'ref') { const mv = q => ({ r: q.r ? (q.ra ? q.r : q.r + x.dr) : 0, c: q.ca ? q.c : q.c + x.dc }), a = mv(n.a), b = n.b ? mv(n.b) : a; return { rng: true, sh: n.sh || x.sh, r1: a.r || 1, c1: a.c, r2: b.r || 1048576, c2: b.c, single: !n.b }; }
+    if (n.t === 'bin') {
+      const a = this.one(this.ev(n.a, x)), b = this.one(this.ev(n.b, x)); if (isErr(a)) throw a; if (isErr(b)) throw b;
+      switch (n.o) { case '+': return N(a) + N(b); case '-': return N(a) - N(b); case '*': return N(a) * N(b); case '/': { const d = N(b); if (!d) throw new XErr('#DIV/0!'); return N(a) / d; } case '^': return N(a) ** N(b); case '&': return T(a) + T(b); }
+      let p = a, q = b; if (p == null) p = typeof q === 'string' ? '' : 0; if (q == null) q = typeof p === 'string' ? '' : 0;
+      const rank = v => typeof v === 'number' ? 0 : typeof v === 'string' ? 1 : 2; let d = rank(p) - rank(q); if (!d) { if (typeof p === 'string') { p = p.toLowerCase(); q = q.toLowerCase(); } d = p < q ? -1 : p > q ? 1 : 0; }
+      return n.o === '=' ? !d : n.o === '<>' ? !!d : n.o === '<' ? d < 0 : n.o === '>' ? d > 0 : n.o === '<=' ? d <= 0 : d >= 0;
+    }
+    const A = i => this.one(this.ev(n.args[i], x)), R = i => this.ev(n.args[i], x), all = f => { for (let i = 0; i < n.args.length; i++) { const v = R(i), rg = v && v.rng; for (const y of this.each(v)) { if (isErr(y)) throw y; f(y, rg); } } };
+    const B = v => { if (isErr(v)) throw v; if (typeof v === 'string') { if (/^true$/i.test(v)) return true; if (/^false$/i.test(v)) return false; throw new XErr('#VALUE!'); } return !!v; };
+    const pair = (rg, sr, f) => { const h = (sr.r1 - rg.r1), w = (sr.c1 - rg.c1), S0 = this.sheets[rg.sh]; for (let r = rg.r1; r <= Math.min(rg.r2, S0.maxR); r++) for (let c = rg.c1; c <= rg.c2; c++) f(this.at(rg.sh, r, c), this.at(sr.sh, r + h, c + w), r - rg.r1, c - rg.c1); };
+    switch (n.f) {
+      case 'SUM': { let s = 0; all((v, rg) => { if (typeof v === 'number') s += v; else if (!rg && v != null) s += N(v); }); return s; }
+      case 'MAX': { let s = -Infinity; all((v, rg) => { if (typeof v === 'number') s = Math.max(s, v); else if (!rg && v != null) s = Math.max(s, N(v)); }); return s === -Infinity ? 0 : s; }
+      case 'COUNTA': { let s = 0; for (let i = 0; i < n.args.length; i++) for (const v of this.each(R(i))) if (v != null) s++; return s; }
+      case 'IF': return B(A(0)) ? A(1) : n.args.length > 2 ? A(2) : false;
+      case 'OR': { let o = false; all(v => { if (v != null && B(v)) o = true; }); return o; }
+      case 'AND': { let o = true; all(v => { if (v != null && !B(v)) o = false; }); return o; }
+      case 'NOT': return !B(A(0));
+      case 'IFERROR': { let v; try { v = A(0); } catch (e) { if (!isErr(e)) throw e; v = e; } return isErr(v) ? A(1) : v; }
+      case 'ISERROR': { try { return isErr(A(0)); } catch (e) { if (!isErr(e)) throw e; return true; } }
+      case 'SEARCH': { const i = T(A(1)).toLowerCase().indexOf(T(A(0)).toLowerCase()); if (i < 0) throw new XErr('#VALUE!'); return i + 1; }
+      case 'TIME': return ((N(A(0)) * 3600 + N(A(1)) * 60 + N(A(2))) % 86400) / 86400;
+      case 'TODAY': { const d = new Date(); return serialOf(d.getFullYear(), d.getMonth() + 1, d.getDate()); }
+      case 'ROW': return n.args.length ? R(0).r1 : x.r;
+      case 'TEXT': return fmtValue(N(A(0)), T(A(1))).text;
+      case 'CEILING.MATH': { const v = N(A(0)), s = n.args.length > 1 ? N(A(1)) : 1; return s ? +(Math.ceil(+(v / s).toFixed(10)) * s).toFixed(10) : 0; }
+      case 'DATEDIF': { const a = Math.floor(N(A(0))), b = Math.floor(N(A(1))), u = T(A(2)).toLowerCase(); if (a > b) throw new XErr('#NUM!'); if (u === 'd') return b - a; const p = serialDate(a), q = serialDate(b); let mo = (q.getUTCFullYear() - p.getUTCFullYear()) * 12 + q.getUTCMonth() - p.getUTCMonth(); if (q.getUTCDate() < p.getUTCDate()) mo--; if (u === 'm') return mo; if (u === 'y') return Math.floor(mo / 12); throw new XErr('#NUM!'); }
+      case 'COUNTIF': { const f = criteria(A(1)); let s = 0; for (const v of this.each(R(0))) if (f(v)) s++; return s; }
+      case 'SUMIF': { const rg = R(0), f = criteria(A(1)), sr = n.args[2] ? R(2) : rg; let s = 0; pair(rg, sr, (k, v) => { if (f(k)) { if (isErr(v)) throw v; if (typeof v === 'number') s += v; } }); return s; }
+      case 'AVERAGEIF': { const rg = R(0), f = criteria(A(1)), sr = n.args[2] ? R(2) : rg; let s = 0, c = 0; pair(rg, sr, (k, v) => { if (f(k)) { if (isErr(v)) throw v; if (typeof v === 'number') { s += v; c++; } } }); if (!c) throw new XErr('#DIV/0!'); return s / c; }
+      case 'AVERAGEIFS': { const sr = R(0), cs = []; for (let i = 1; i < n.args.length; i += 2) cs.push([R(i), criteria(A(i + 1))]); let s = 0, c = 0; pair(sr, sr, (v, _, r, k) => { if (typeof v === 'number' && cs.every(([g, f]) => f(this.at(g.sh, g.r1 + r, g.c1 + k)))) { s += v; c++; } }); if (!c) throw new XErr('#DIV/0!'); return s / c; }
+      case 'VLOOKUP': {
+        const key = A(0), g = R(1), ci = N(A(2)), exact = n.args.length > 3 && !B(A(3)); if (isErr(key)) throw key; if (ci > g.c2 - g.c1 + 1) throw new XErr('#REF!'); const S0 = this.sheets[g.sh]; if (!S0) throw new XErr('#REF!');
+        const kk = typeof key === 'string' ? key.toLowerCase() : key; let hit = 0; for (let r = g.r1; r <= Math.min(g.r2, S0.maxR); r++) { let v = this.at(g.sh, r, g.c1); if (typeof v === 'string') v = v.toLowerCase(); if (exact ? v === kk : v != null && typeof v === typeof kk && v <= kk) { hit = r; if (exact) break; } }
+        if (!hit) throw new XErr('#N/A'); return this.at(g.sh, hit, g.c1 + ci - 1);
+      }
+    }
+    throw new Error('지원하지 않는 함수: ' + n.f);
+  }
+  // ── 저장: 바꾼 칸과 계산 결과가 달라진 칸만 고친다
+  async save() {
+    const zip = this.zip.slice(), body = (ref, cell, a) => {
+      a = a.replace(/ t="[^"]*"/, '').replace(/\s+$/, ''); const v = cell.f ? this.val(cell.sh, ref) : cell.v; let t = '', inner = '';
+      if (v != null) { if (typeof v === 'number') inner = `<v>${v}</v>`; else if (typeof v === 'boolean') { t = ' t="b"'; inner = `<v>${+v}</v>`; } else if (isErr(v)) { t = ' t="e"'; inner = `<v>${toXml(v.c)}</v>`; } else if (cell.f) { t = ' t="str"'; inner = `<v>${toXml(v)}</v>`; } else if (this.sstIdx.has(v)) { t = ' t="s"'; inner = `<v>${this.sstIdx.get(v)}</v>`; } else { t = ' t="inlineStr"'; inner = `<is><t xml:space="preserve">${toXml(v)}</t></is>`; } }
+      return { a, t, inner };
+    };
+    const same = (a, b) => typeof a === 'number' && typeof b === 'number' ? Math.abs(a - b) <= 1e-12 * Math.max(1, Math.abs(a)) : isErr(a) && isErr(b) ? a.c === b.c : (a ?? '') === (b ?? '');
+    for (const name of this.order) {
+      const S0 = this.sheets[name], ed = this.edits.get(name) || new Set(), seen = new Set(); let hit = false;
+      let xml = S0.xml.replace(/<c r="([A-Z]+\d+)"([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g, (all, ref, a, inner = '') => {
+        const cell = S0.cells.get(ref), isEd = ed.has(ref); seen.add(ref); if (!isEd && (!cell.f || same(this.at(name, cell.r, cell.c), cell.cache))) return all;
+        hit = true; cell.sh = name; const b = body(ref, cell, a), f = cell.f ? (isEd ? `<f>${toXml(cell.f)}</f>` : (inner.match(/<f[^>]*?(?:\/>|>[\s\S]*?<\/f>)/) || [''])[0]) : '';
+        return f || b.inner ? `<c r="${ref}"${b.a}${b.t}>${f}${b.inner}</c>` : `<c r="${ref}"${b.a}/>`;
+      });
+      const add = [...ed].filter(r => !seen.has(r) && S0.cells.get(r).v != null);
+      if (add.length) { hit = true; xml = this.addCells(xml, S0, add, body); }
+      if (hit) await zipSet(zip, S0.path, xml);
+    }
+    let wb = await zipText(zip, 'xl/workbook.xml'); if (!/fullCalcOnLoad/.test(wb)) { wb = /<calcPr[^>]*\/>/.test(wb) ? wb.replace(/<calcPr([^>]*?)\/>/, '<calcPr$1 fullCalcOnLoad="1"/>') : wb.replace(/<\/workbook>/, '<calcPr fullCalcOnLoad="1"/></workbook>'); await zipSet(zip, 'xl/workbook.xml', wb); }
+    if (this.dropped) { // 수식 칸이 값으로 바뀌면 계산 순서 목록은 엑셀이 다시 만들게 한다
+      const i = zip.findIndex(f => f.name === 'xl/calcChain.xml'); if (i >= 0) { zip.splice(i, 1); await zipSet(zip, '[Content_Types].xml', (await zipText(zip, '[Content_Types].xml')).replace(/<Override[^>]*calcChain[^>]*\/>/, '')); await zipSet(zip, 'xl/_rels/workbook.xml.rels', (await zipText(zip, 'xl/_rels/workbook.xml.rels')).replace(/<Relationship [^>]*calcChain[^>]*\/>/, '')); }
+    }
+    return zipSave(zip);
+  }
+  addCells(xml, S0, refs, body) {
+    const by = {}; for (const ref of refs) { const c = S0.cells.get(ref); (by[c.r] = by[c.r] || []).push([c.c, ref, c]); }
+    const mk = (ref, c) => { const b = body(ref, c, c.s ? ` s="${c.s}"` : ''); return `<c r="${ref}"${b.a}${b.t}>${b.inner}</c>`; };
+    for (const r of Object.keys(by).map(Number).sort((a, b) => a - b)) {
+      const re = new RegExp(`<row r="${r}"([^>]*?)(?:/>|>([\\s\\S]*?)</row>)`), m = xml.match(re);
+      if (m) { const cs = [...(m[2] || '').matchAll(/<c r="([A-Z]+)\d+"[^>]*?(?:\/>|>[\s\S]*?<\/c>)/g)].map(y => [colNum(y[1]), y[0]]); for (const [c, ref, cell] of by[r]) cs.push([c, mk(ref, cell)]); cs.sort((a, b) => a[0] - b[0]); xml = xml.replace(re, () => `<row r="${r}"${m[1]}>${cs.map(y => y[1]).join('')}</row>`); }
+      else { const row = `<row r="${r}">${by[r].sort((a, b) => a[0] - b[0]).map(([, ref, c]) => mk(ref, c)).join('')}</row>`; let pos = -1; const rr = /<row r="(\d+)"/g; let q; while ((q = rr.exec(xml))) if (+q[1] > r) { pos = q.index; break; } xml = pos >= 0 ? xml.slice(0, pos) + row + xml.slice(pos) : xml.replace(/<\/sheetData>|<sheetData\/>/, t => t === '<sheetData/>' ? `<sheetData>${row}</sheetData>` : row + t); }
+    }
+    return xml.replace(/<dimension ref="[^"]*"\/>/, d => { const m = d.match(/ref="([A-Z]+)(\d+):([A-Z]+)(\d+)"/); return m ? `<dimension ref="${m[1]}${m[2]}:${colName(Math.max(colNum(m[3]), S0.maxC))}${Math.max(+m[4], S0.maxR)}"/>` : d; });
+  }
+  // ── 서식
+  styles() {
+    if (this._st) return this._st; const P = s => new DOMParser().parseFromString(s, 'application/xml'), d = P(this.stylesXml), kid = (e, n) => e ? [...e.children].find(c => c.localName === n) : null, kids = (n, c) => { const e = kid(d.documentElement, n); return e ? [...e.children].filter(y => y.localName === c) : []; };
+    const th = []; if (this.themeXml) { const cs = P(this.themeXml).getElementsByTagNameNS('*', 'clrScheme')[0]; for (const e of cs ? cs.children : []) { const c = e.children[0]; th.push(c.getAttribute('lastClr') || c.getAttribute('val')); } [th[0], th[1], th[2], th[3]] = [th[1], th[0], th[3], th[2]]; }
+    const ci = [...d.getElementsByTagName('rgbColor')].map(e => e.getAttribute('rgb').slice(2)), STD = '000000,FFFFFF,FF0000,00FF00,0000FF,FFFF00,FF00FF,00FFFF,000000,FFFFFF,FF0000,00FF00,0000FF,FFFF00,FF00FF,00FFFF,800000,008000,000080,808000,800080,008080,C0C0C0,808080,9999FF,993366,FFFFCC,CCFFFF,660066,FF8080,0066CC,CCCCFF,000080,FF00FF,FFFF00,00FFFF,800080,800000,008080,0000FF,00CCFF,CCFFFF,CCFFCC,FFFF99,99CCFF,FF99CC,CC99FF,FFCC99,3366FF,33CCCC,99CC00,FFCC00,FF9900,FF6600,666699,969696,003366,339966,003300,333300,993300,993366,333399,333333'.split(',');
+    const color = e => { if (!e) return ''; let h = e.getAttribute('rgb') ? e.getAttribute('rgb').slice(-6) : e.hasAttribute('theme') ? th[+e.getAttribute('theme')] : e.hasAttribute('indexed') ? (ci.length ? ci : STD)[+e.getAttribute('indexed')] : ''; if (!h) return ''; const t = +(e.getAttribute('tint') || 0); if (t) h = tint(h, t); return '#' + h; };
+    const font = f => ({ b: !!kid(f, 'b'), i: !!kid(f, 'i'), st: !!kid(f, 'strike'), sz: +(kid(f, 'sz') ? kid(f, 'sz').getAttribute('val') : 0), col: color(kid(f, 'color')) }), fill = (f, dx) => { const p = kid(f, 'patternFill'); if (!p) return ''; const t = p.getAttribute('patternType'); if (dx) return color(kid(p, 'bgColor')) || color(kid(p, 'fgColor')); return !t || t === 'none' ? '' : color(kid(p, 'fgColor')); };
+    const W = { thin: '1px solid', hair: '1px dotted', dotted: '1px dotted', dashed: '1px dashed', dashDot: '1px dashed', medium: '2px solid', mediumDashed: '2px dashed', thick: '3px solid', double: '3px double' }, border = b => { const o = {}; for (const s of ['left', 'right', 'top', 'bottom']) { const e = kid(b, s), t = e && e.getAttribute('style'); o[s] = t ? `${W[t] || '1px solid'} ${color(kid(e, 'color')) || '#000'}` : ''; } return o; };
+    const nf = {}; for (const e of kids('numFmts', 'numFmt')) nf[e.getAttribute('numFmtId')] = e.getAttribute('formatCode');
+    const BI = { 0: 'General', 1: '0', 2: '0.00', 3: '#,##0', 4: '#,##0.00', 9: '0%', 10: '0.00%', 14: 'yyyy-mm-dd', 20: 'h:mm', 21: 'h:mm:ss', 22: 'yyyy-mm-dd h:mm', 37: '#,##0', 38: '#,##0', 41: '#,##0', 43: '#,##0.00', 45: 'mm:ss', 46: '[h]:mm:ss', 49: '@' };
+    const F = kids('fonts', 'font').map(font), L = kids('fills', 'fill').map(f => fill(f)), Bd = kids('borders', 'border').map(border);
+    const xf = kids('cellXfs', 'xf').map(e => { const a = kid(e, 'alignment'), g = n => a ? a.getAttribute(n) : null, id = e.getAttribute('numFmtId'); return { font: F[+e.getAttribute('fontId')] || {}, fill: L[+e.getAttribute('fillId')] || '', bd: Bd[+e.getAttribute('borderId')] || {}, fmt: nf[id] || BI[id] || 'General', h: g('horizontal'), v: g('vertical'), wrap: g('wrapText') === '1', ind: +(g('indent') || 0) }; });
+    const dxf = kids('dxfs', 'dxf').map(e => ({ fill: kid(e, 'fill') ? fill(kid(e, 'fill'), true) : '', font: kid(e, 'font') ? font(kid(e, 'font')) : null }));
+    return this._st = { xf, dxf };
+  }
+  layout(name) {
+    const S0 = this.sheets[name]; if (S0.lay) return S0.lay; const x = S0.xml, at = (s, n) => (s.match(new RegExp(` ${n}="([^"]*)"`)) || [])[1], fp = (x.match(/<sheetFormatPr[^>]*>/) || [''])[0], dw = +(at(fp, 'defaultColWidth') || 8.43), dh = +(at(fp, 'defaultRowHeight') || 15);
+    const cols = {}, rows = {}; for (const m of x.matchAll(/<col [^>]*>/g)) for (let c = +at(m[0], 'min'); c <= Math.min(+at(m[0], 'max'), 200); c++) cols[c] = { w: at(m[0], 'hidden') === '1' ? 0 : +(at(m[0], 'width') || dw) };
+    for (const m of x.matchAll(/<row r="(\d+)"[^>]*>/g)) rows[m[1]] = { h: at(m[0], 'hidden') === '1' ? 0 : +(at(m[0], 'ht') || dh) };
+    const merges = [...x.matchAll(/<mergeCell ref="([A-Z]+)(\d+):([A-Z]+)(\d+)"/g)].map(m => ({ c1: colNum(m[1]), r1: +m[2], c2: colNum(m[3]), r2: +m[4] }));
+    const cf = []; for (const m of x.matchAll(/<conditionalFormatting[^>]*sqref="([^"]*)"[^>]*>([\s\S]*?)<\/conditionalFormatting>/g)) { const rg = m[1].split(' ').map(q => { const [a, b] = q.split(':').map(splitRef); return { r1: a[0], c1: a[1], r2: (b || a)[0], c2: (b || a)[1] }; }); for (const u of m[2].matchAll(/<cfRule([^>]*)>([\s\S]*?)<\/cfRule>/g)) cf.push({ rg, type: at(u[1], 'type'), op: at(u[1], 'operator'), dx: +at(u[1], 'dxfId'), pr: +at(u[1], 'priority'), fs: [...u[2].matchAll(/<formula>([\s\S]*?)<\/formula>/g)].map(y => unxml(y[1])) }); }
+    cf.sort((a, b) => a.pr - b.pr);
+    const pane = (x.match(/<pane [^>]*state="frozen"[^>]*>/) || [''])[0];
+    return S0.lay = { cols, rows, merges, cf, dw, dh, fx: +(at(pane, 'xSplit') || 0), fy: +(at(pane, 'ySplit') || 0) };
+  }
+  cfFor(name, r, c, v) {
+    const L = this.layout(name); let fill = '', font = null;
+    for (const q of L.cf) {
+      const g = q.rg.find(y => r >= y.r1 && r <= y.r2 && c >= y.c1 && c <= y.c2); if (!g) continue; let hit = false; const o = q.rg[0], E = f => { const y = this.one(this.ev(parseFormula(f), { sh: name, r, c, dr: r - o.r1, dc: c - o.c1 })); if (isErr(y)) throw y; return y; };
+      try { if (q.type === 'cellIs') { if (v == null && q.op !== 'equal') continue; const a = E(q.fs[0]), b = q.fs[1] != null ? E(q.fs[1]) : null, rk = z => typeof z === 'string' ? 1 : 0, cp = z => { const p = v == null ? 0 : v; return rk(p) !== rk(z) ? rk(p) - rk(z) : p < z ? -1 : p > z ? 1 : 0; }; if (isErr(v)) continue; hit = { equal: () => cp(a) === 0, notEqual: () => cp(a) !== 0, greaterThan: () => cp(a) > 0, lessThan: () => cp(a) < 0, greaterThanOrEqual: () => cp(a) >= 0, lessThanOrEqual: () => cp(a) <= 0, between: () => cp(a) >= 0 && cp(b) <= 0 }[q.op]?.() || false; } else if (q.fs.length) hit = !!E(q.fs[0]); } catch (e) { hit = false; }
+      if (hit) { const d = this.styles().dxf[q.dx]; if (d) { fill = fill || d.fill; font = font || d.font; } }
+    }
+    return { fill, font };
+  }
+  spill(name, r, c, C, cols, cw, X, skip, span, o) { // 긴 글자가 옆의 빈 칸으로 넘어가 보이는 엑셀 동작
+    const q = this.sheets[name].cells.get(colName(c) + r); if (!q) return null; const v = this.at(name, r, c), x = X(r, c); if (typeof v !== 'string' || !v || x.wrap || (x.h && !/^(general|left|centerContinuous)$/.test(x.h)) || (o.cell && o.cell(colName(c) + r, r, c, v))) return null;
+    const need = [...v].reduce((a, h) => a + (h > '\u1100' ? 1 : .56), 0) * ((x.font || {}).sz || 11) * 1.25; let w = cw(c), n = c, i = cols.indexOf(c); const cc = x.h === 'centerContinuous'; while ((cc || w < need) && cols[i + 1]) { const k = cols[i + 1]; if (cc && X(r, k).h !== 'centerContinuous') break; if (skip.has(r + ',' + k) || span.has(r + ',' + k) || this.at(name, r, k) != null || ((X(r, k).bd || {}).left || (X(r, n).bd || {}).right)) break; n = k; w += cw(k); i++; }
+    if (n === c) return null; let cs = 0; for (const k of cols) if (k >= c && k <= n) { cs++; if (k > c) skip.add(r + ',' + k); } return { r1: r, r2: r, c1: c, c2: n, rs: 1, cs };
+  }
+  html(name, o = {}) { // 시트를 엑셀과 같은 모양의 표로
+    const S0 = this.sheets[name], L = this.layout(name), st = this.styles(), px = w => Math.round(w * 7 + 5), cw = c => L.cols[c] ? (L.cols[c].w ? px(L.cols[c].w) : 0) : px(L.dw), rh = r => L.rows[r] ? L.rows[r].h * 4 / 3 : L.dh * 4 / 3;
+    let R = S0.maxR, C = S0.maxC; for (const [, c] of S0.cells) { const x = st.xf[c.s]; if (x && (x.fill || x.bd.bottom || x.bd.right) && c.r <= S0.maxR + 2 && c.c <= S0.maxC + 1) { R = Math.max(R, c.r); C = Math.max(C, c.c); } } R = Math.min(R, o.maxRow || R); C = Math.min(C, o.maxCol || C);
+    const fx = o.fx ?? L.fx, fy = o.fy ?? L.fy, r0 = o.minRow || 1, span = new Map(), skip = new Set(), vis = (a, b, f) => { let n = 0; for (let i = a; i <= b; i++) if (f(i)) n++; return n; };
+    for (const m of L.merges) { if (m.r1 > R || m.c1 > C) continue; let first = null; for (let r = m.r1; r <= Math.min(m.r2, R); r++) for (let c = m.c1; c <= Math.min(m.c2, C); c++) { if (!rh(r) || !cw(c)) continue; if (!first) { first = r + ',' + c; span.set(first, { ...m, rs: vis(r, Math.min(m.r2, R), rh), cs: vis(c, Math.min(m.c2, C), cw) }); } else skip.add(r + ',' + c); } }
+    const X = (r, c) => { const q = S0.cells.get(colName(c) + r); return q ? st.xf[q.s] || {} : {}; }, cols = []; let left = 0; const lx = {}; for (let c = 1; c <= C; c++) if (cw(c)) { cols.push(c); lx[c] = left; left += cw(c); }
+    let top = 0, h = `<table class="xl" style="width:${left}px"><colgroup>${cols.map(c => `<col style="width:${cw(c)}px">`).join('')}</colgroup><tbody>`;
+    for (let r = r0; r <= R; r++) {
+      if (!rh(r)) continue; h += `<tr style="height:${rh(r)}px">`;
+      for (const c of cols) {
+        const k = r + ',' + c; if (skip.has(k)) continue; const m = span.get(k) || this.spill(name, r, c, C, cols, cw, X, skip, span, o), or = m ? m.r1 : r, oc = m ? m.c1 : c, ref = colName(oc) + or, q = S0.cells.get(ref), x = X(or, oc), v = this.at(name, or, oc), cf = L.cf.length ? this.cfFor(name, or, oc, v) : {}, lr = m ? m.r2 : r, lc = m ? m.c2 : c;
+        const f = fmtValue(v, x.fmt || 'General'), ft = { ...(x.font || {}), ...(cf.font ? { b: cf.font.b || (x.font || {}).b, col: cf.font.col || (x.font || {}).col } : {}) }, bg = cf.fill || x.fill, s = [];
+        const bR = (X(lr, lc).bd || {}).right || (X(r, lc + 1).bd || {}).left, bB = (X(lr, lc).bd || {}).bottom || (X(lr + 1, c).bd || {}).top, bL = c === cols[0] && (x.bd || {}).left, bT = r === r0 && (x.bd || {}).top;
+        if (bg) s.push('background:' + bg); if (ft.b) s.push('font-weight:700'); if (ft.i) s.push('font-style:italic'); if (ft.st) s.push('text-decoration:line-through'); if (ft.sz) s.push(`font-size:${(ft.sz * 1.2).toFixed(1)}px`); if (f.color || ft.col) s.push('color:' + (f.color || ft.col));
+        if (bR) s.push('border-right:' + bR); if (bB) s.push('border-bottom:' + bB); if (bL) s.push('border-left:' + bL); if (bT) s.push('border-top:' + bT);
+        const al = x.h && x.h !== 'general' ? (/center/i.test(x.h) ? 'center' : x.h === 'right' ? 'right' : x.h === 'left' ? 'left' : 'center') : typeof v === 'number' ? 'right' : typeof v === 'boolean' || isErr(v) ? 'center' : 'left'; if (al !== 'left') s.push('text-align:' + al); s.push('vertical-align:' + (x.v === 'center' ? 'middle' : x.v === 'top' ? 'top' : 'bottom')); if (x.wrap) s.push('white-space:pre-wrap');
+        const sx = lc <= fx, sy = lr <= fy; if (sx) s.push(`left:${lx[c]}px`); if (sy) s.push(`top:${top}px`);
+        const ex = o.cell ? o.cell(ref, or, oc, v) : null, txt = esc(f.text);
+        h += `<td${m && m.rs > 1 ? ` rowspan="${m.rs}"` : ''}${m && m.cs > 1 ? ` colspan="${m.cs}"` : ''} class="${sx ? 'fx ' : ''}${sy ? 'fy ' : ''}${ex && ex.cls || ''}" style="${esc(s.join(';'))}">${ex && ex.click ? `<button data-ref="${ref}" aria-label="${esc(ex.label || ref)}"${ex.tip ? ` title="${esc(ex.tip)}"` : ''}>${txt}</button>` : txt}</td>`;
+      }
+      h += '</tr>'; top += rh(r);
+    }
+    return h + '</tbody></table>';
+  }
+}
+function tint(h, t) {
+  const c = [0, 2, 4].map(i => parseInt(h.substr(i, 2), 16) / 255), mx = Math.max(...c), mn = Math.min(...c); let l = (mx + mn) / 2, s = 0, u = 0; const d = mx - mn;
+  if (d) { s = l > .5 ? d / (2 - mx - mn) : d / (mx + mn); u = mx === c[0] ? (c[1] - c[2]) / d + (c[1] < c[2] ? 6 : 0) : mx === c[1] ? (c[2] - c[0]) / d + 2 : (c[0] - c[1]) / d + 4; u /= 6; }
+  l = t < 0 ? l * (1 + t) : l * (1 - t) + t; const q = l < .5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q, g = x => { x = (x + 1) % 1; return x < 1 / 6 ? p + (q - p) * 6 * x : x < .5 ? q : x < 2 / 3 ? p + (q - p) * (2 / 3 - x) * 6 : p; };
+  return (s ? [g(u + 1 / 3), g(u), g(u - 1 / 3)] : [l, l, l]).map(x => Math.round(x * 255).toString(16).padStart(2, '0')).join('');
+}
+function fmtValue(v, code) { // 엑셀 표시 형식
+  if (v == null) return { text: '' }; if (isErr(v)) return { text: v.c }; if (typeof v === 'boolean') return { text: v ? 'TRUE' : 'FALSE' }; if (typeof v === 'string') return { text: v };
+  const secs = code.split(/;(?=(?:[^"]*"[^"]*")*[^"]*$)/); let f = secs[0], n = v, color = ''; if (v < 0 && secs[1]) { f = secs[1]; n = -v; } else if (v === 0 && secs[2]) f = secs[2];
+  if (/\[red\]/i.test(f)) color = '#ff0000'; f = f.replace(/\[(red|black|blue|white|green|yellow|magenta|cyan|\$[^\]]*)\]/gi, '');
+  if (/general/i.test(f) || f === '@' || f === '') return { text: String(+n.toPrecision(10)), color };
+  f = f.replace(/_./g, '').replace(/\*./g, ''); const lit = []; f = f.replace(/"([^"]*)"|\\(.)/g, (_, a, b) => { lit.push(a ?? b); return '\u0001' + String.fromCharCode(0xe000 + lit.length - 1); }); const back = s => s.replace(/\u0001([\ue000-\uefff])/g, (_, c) => lit[c.charCodeAt(0) - 0xe000]);
+  if (/[ymdhs]/i.test(f)) {
+    if (n < 0) return { text: '#####', color }; const tot = Math.round(n * 86400), d = serialDate(tot / 86400), p2 = x => String(x).padStart(2, '0'); let prevH = false; const el = /\[h+\]/i.test(f);
+    const out = f.replace(/\[h+\]|\[m+\]|yyyy|yy|mmmm|mmm|mm|m|dd|d|hh|h|ss|s|am\/pm|@/gi, (t, i) => { const u = t.toLowerCase(), nx = f.slice(i + t.length); let r; if (u[0] === '[') { r = u[1] === 'h' ? Math.floor(tot / 3600) : Math.floor(tot / 60); prevH = true; return r; } if (u[0] === 'm') { const mi = prevH || /^[^a-z]*s/i.test(nx); prevH = false; const val = mi ? d.getUTCMinutes() : d.getUTCMonth() + 1; return u.length > 1 ? p2(val) : val; } if (u[0] === 'h') { prevH = true; return u.length > 1 ? p2(d.getUTCHours()) : d.getUTCHours(); } if (u === 'yyyy') return d.getUTCFullYear(); if (u === 'yy') return p2(d.getUTCFullYear() % 100); if (u[0] === 'd') return u.length > 1 ? p2(d.getUTCDate()) : d.getUTCDate(); if (u[0] === 's') return u.length > 1 ? p2(d.getUTCSeconds()) : d.getUTCSeconds(); return ''; });
+    return { text: back(out).trim(), color };
+  }
+  const m = f.match(/[#0?][#0?,]*(?:\.([0#?]+))?/); if (!m) return { text: back(f).trim(), color };
+  const pct = f.includes('%'), dp = m[1] ? m[1].length : 0; let t = Math.abs(pct ? n * 100 : n).toFixed(dp); if (/,/.test(m[0])) t = t.replace(/\B(?=(\d{3})+(?!\d))(?<!\.\d*)/g, ','); if (n < 0) t = '-' + t;
+  return { text: back(f.slice(0, m.index) + t + f.slice(m.index + m[0].length)).trim(), color };
+}
+
+// ───────────── 근태현황 · 연차사용대장 ─────────────
+// S.data.books = { att: { '2027-01': {id,name,at} }, leave: { '2027': {id,name,at} } }  원본 엑셀은 media/{id}.bin, 원본 데이터 키(d)로 잠금
+// S.data.att   = { raw: { '2027-01': { '04': [[13칸]…] } }, fix: { '2027-01-04|이름': { st, hrs, note } } }
+// S.data.leaves = [{ id, name, type, dates[], doc, note, src: manual|excel|att, at, by }]
+// 근태·휴가 자료는 열람자와 공유 링크에 주지 않는다 (redact)
+const LTYPES = ['연차', '반차', '기타'], ASTATUS = ['정상', '정상/야근', '외근', '연차', '반차', '지각', '기타'];
+const RAWHEAD = ['근무일자', '조직', '이름', '직급', '근무조', '근무스케줄', '출근시간', '퇴근시간', '출근판정', '퇴근판정', '지각시간', '야간근무시간', '총근무시간'];
+const canSeeBooks = () => S.me && !S.shareId && !!S.dek && S.me.role !== 'viewer';
+const HOLIDAYS = { // 관공서 공휴일 (우주항공청 2027년 월력요항 기준, 임시공휴일은 지정되면 추가)
+  2027: { '01-01': '신정', '02-06': '설 연휴', '02-07': '설날', '02-08': '설 연휴', '02-09': '설 대체공휴일', '03-01': '삼일절', '05-01': '노동절', '05-03': '노동절 대체공휴일', '05-05': '어린이날', '05-13': '부처님오신날', '06-06': '현충일', '07-17': '제헌절', '07-19': '제헌절 대체공휴일', '08-15': '광복절', '08-16': '광복절 대체공휴일', '09-14': '추석 연휴', '09-15': '추석', '09-16': '추석 연휴', '10-03': '개천절', '10-04': '개천절 대체공휴일', '10-09': '한글날', '10-11': '한글날 대체공휴일', '12-25': '성탄절', '12-27': '성탄절 대체공휴일' },
+};
+const WD = '일월화수목금토', p2 = n => String(n).padStart(2, '0'), H8 = 8 / 24;
+const isoD = d => `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+const fromIso = s => { const [y, m, d] = s.split('-').map(Number); return D(y, m - 1, d); };
+const holidayOf = iso => (HOLIDAYS[+iso.slice(0, 4)] || {})[iso.slice(5)] || '';
+const offReason = iso => holidayOf(iso) || ([0, 6].includes(fromIso(iso).getDay()) ? '주말' : '');
+const mdw = iso => { const d = fromIso(iso); return `${d.getMonth() + 1}/${d.getDate()}(${WD[d.getDay()]})`; };
+function datesBetween(a, b) { const out = []; for (let d = fromIso(a), e = fromIso(b); d <= e && out.length < 400; d = addDays(d, 1)) out.push(isoD(d)); return out; }
+const shortDates = ds => ds.length === 1 ? mdw(ds[0]) : `${mdw(ds[0])} ~ ${mdw(ds[ds.length - 1])}, ${ds.length}일`;
+const squash = v => String(v ?? '').replace(/\s+/g, '');
+const ymLabel = ym => `${ym.slice(0, 4)}년 ${+ym.slice(5)}월`;
+const bk = () => { const d = S.data; d.books = d.books || {}; d.books.att = d.books.att || {}; d.books.leave = d.books.leave || {}; d.att = d.att || {}; d.att.raw = d.att.raw || {}; d.att.fix = d.att.fix || {}; d.leaves = d.leaves || []; return d; };
+const attMonths = () => { const d = S.data; return [...new Set([...Object.keys((d.books || {}).att || {}), ...Object.keys((d.att || {}).raw || {})])].sort(); };
+const leaveYears = () => { const d = S.data; return [...new Set([...Object.keys((d.books || {}).leave || {}), ...(d.leaves || []).map(e => e.dates[0].slice(0, 4))])].sort(); };
+const leaveMap = (src) => { const m = new Map(); for (const e of S.data.leaves || []) if (!src || src(e)) for (const d of e.dates) m.set(`${e.name}|${d}`, e); return m; };
+
+// ── 원본 엑셀 보관 (원본 데이터 키로 잠금)
+const TPLBYTES = new Map();
+const openLocked = (key, id, f) => aesDec(key, f.subarray(0, 12), f.subarray(12), 'hrv-media:' + id);
+async function tplBytes(id) {
+  if (TPLBYTES.has(id)) return TPLBYTES.get(id); let b;
+  try { b = await openLocked(S.dek, id, await fetchMediaBytes(id)); }
+  catch (e) { if (!ghReady()) throw new Error('엑셀 양식이 아직 반영되지 않았습니다. 1~2분 뒤 다시 열어 주세요'); const r = await ghApi(`/contents/media/${id}.bin?ref=${encodeURIComponent(gh().branch || 'main')}`, { raw: true }); if (!r.ok) throw new Error('엑셀 양식을 불러오지 못했습니다'); b = await openLocked(S.dek, id, new Uint8Array(await r.arrayBuffer())); }
+  TPLBYTES.set(id, b); return b;
+}
+const bookIds = () => { const b = (S.data.books || {}); return [...Object.values(b.att || {}), ...Object.values(b.leave || {})].map(x => x.id); };
+
+// ── 근태 파일 구조 읽기
+function attShape(b) {
+  const s1 = b.order.find(n => /본부별\s*근태현황/.test(n)), s2 = b.order.find(n => /근무시간\s*통계/.test(n)), s3 = b.order.find(n => /근태현황$/.test(n) && n !== s1);
+  if (!s1 || !s2 || !s3) return null;
+  const t = String(b.val(s3, 'A1') || '').match(/(\d{4})\s*년\s*(\d{1,2})\s*월/); if (!t) throw new Error(`${s3} 시트 A1에서 연월을 찾지 못했습니다`);
+  const y = +t[1], m = +t[2], last = new Date(y, m, 0).getDate(), ym = `${y}-${p2(m)}`; let hr = 0; for (let r = 1; r <= 40; r++) if (squash(b.val(s3, 'C' + r)) === '성명') { hr = r; break; } if (!hr) throw new Error(`${s3} 시트에서 '성명' 줄을 찾지 못했습니다`);
+  const dcol = {}; for (let c = 4; c <= 40; c++) { const v = b.at(s3, hr - 1, c); if (typeof v === 'number' && v >= 1 && v <= 31 && !dcol[v]) dcol[v] = colName(c); } for (let d = 1; d <= last; d++) { if (!dcol[d]) throw new Error(`${s3} 시트에 ${d}일 칸이 없습니다`); if (!b.sheets[p2(d)]) throw new Error(`'${p2(d)}' 날짜 시트가 없습니다`); if (squash(b.val(p2(d), 'C1')) !== '이름' || squash(b.val(p2(d), 'M1')) !== '총근무시간') throw new Error(`'${p2(d)}' 시트의 제목 줄이 세콤 양식과 다릅니다`); }
+  const staff = []; for (let r = hr + 1; r <= hr + 200; r += 3) { const n = b.val(s3, 'C' + r); if (typeof n !== 'string' || !n.trim()) break; if (squash(b.val(s3, 'C' + (r + 1))) !== '총근무') throw new Error(`${s3} ${n} 아래에 '총 근무' 줄이 없습니다`); staff.push({ name: n.trim(), row: r }); }
+  if (!staff.length) throw new Error(`${s3} 시트에 직원이 없습니다`);
+  const wk = []; for (let c = 1; c <= 60; c++) { const x = squash(b.at(s2, 4, c)).match(/^(\d)주차/); if (x) wk.push({ n: +x[1], col: colName(c) }); }
+  const srow = {}; for (let r = 5; r <= 200; r++) { const n = b.val(s2, 'F' + r); if (typeof n === 'string' && n.trim() && squash(b.val(s2, 'G' + (r + 1))) === '실근무') srow[n.trim()] = r + 1; }
+  return { kind: 'att', key: ym, y, m, last, s1, s2, s3, dcol, staff, wk, srow };
+}
+function dayRows(b, d) { const sh = p2(d), out = [], S0 = b.sheets[sh]; for (let r = 2; r <= S0.maxR; r++) { const row = RAWHEAD.map((_, i) => rawText(b.raw(sh, colName(i + 1) + r), i)); if (row[2]) out.push(row); } return out; }
+function rawText(v, i) { // 세콤 원본은 모두 글자. 엑셀이 숫자로 바꿔 저장한 경우만 되돌린다
+  if (v == null) return ''; if (typeof v !== 'number') return String(v).trim(); if (i === 0) return serialIso(v); const t = Math.round(v * 86400), hms = x => `${p2(Math.floor(x / 3600))}:${p2(Math.floor(x % 3600 / 60))}`;
+  if (i === 6 || i === 7) return v > 1000 ? `${serialIso(v)} ${hms(t % 86400)}:${p2(t % 60)}` : hms(t); return i >= 10 ? hms(t) : String(v);
+}
+// 한 사람의 하루: 상태·총 근무를 정하고 확인할 점을 남긴다. 직접 고친 값 > 연차대장에 등록한 휴가 > 세콤 > 기본값
+function resolveDay(name, iso, base, row, explicit) {
+  const fix = ((S.data.att || {}).fix || {})[`${iso}|${name}`] || {}, o = { st: base || '', src: 'base', hrs: undefined, warn: [], fix, row };
+  let raw = '';
+  if (row) {
+    const sc = row[5], out = base === '외근'; const night = textNum(row[11]) > 0;
+    raw = /반차/.test(sc) ? '반차' : /연차|월차/.test(sc) ? '연차' : /휴가/.test(row[8]) || /예비군|민방위|경조|공가|병가|특별|휴가|휴무|생일|기념일|스페셜/.test(sc) ? '기타' : out ? '외근' : /지각/.test(row[8]) ? '지각' : night ? '정상/야근' : '정상';
+    if (raw === '기타' || !/^(평일|연차|월차|오전반차|오후반차|반차)$/.test(sc)) o.warn.push(['sched', `근무스케줄 '${sc}' → ${raw}`]);
+    o.st = raw; o.src = 'raw';
+  }
+  if (explicit) { if (row && raw !== explicit.type) o.warn.push(['diff', `세콤 '${row[5]}' / 연차대장 '${explicit.type}'`]); o.st = explicit.type; o.src = 'leave'; }
+  if (fix.st) { if (explicit && explicit.type !== fix.st) o.warn.push(['diff', `근태에서 직접 고친 값 '${fix.st}' / 연차대장 '${explicit.type}'`]); o.st = fix.st; o.src = 'fix'; }
+  if (row) {
+    const tot = textNum(row[12]), has = tot > 0, noIn = !row[6] && !row[7];
+    if (o.st === '연차' || o.st === '기타') o.hrs = has ? undefined : null;
+    else if (base === '외근' && o.st === '외근') o.hrs = undefined;
+    else if (!has) { o.hrs = o.st === '반차' ? H8 / 2 : H8; o.est = true; if (o.st !== '외근') o.warn.push(noIn && o.st !== '반차' ? ['none', '출퇴근 기록 없음'] : ['miss', `${row[6] ? '퇴근' : '출근'} 기록 없음`]); }
+  } else if (o.src !== 'base' && (o.st === '연차' || o.st === '기타')) o.hrs = null;
+  if (fix.hrs) { o.hrs = textNum(fix.hrs); o.est = false; o.fixH = true; }
+  return o;
+}
+async function buildAtt(ym) { // 원본 양식 + 세콤 자료 + 고친 값 → 완성된 월 근태 파일
+  const t = S.data.books.att[ym], b = await Book.open(await tplBytes(t.id)), A = attShape(b), raw = ((S.data.att || {}).raw || {})[ym] || {}, exp = leaveMap(e => e.src !== 'att'), info = {}, checks = { none: [], miss: [], diff: [], sched: [], off: [], over: [] };
+  for (let d = 1; d <= A.last; d++) {
+    const dd = p2(d), rows = raw[dd], iso = `${ym}-${dd}`, by = {};
+    if (rows) { const end = Math.max(rows.length + 1, b.sheets[dd].maxR); rows.forEach(r => by[r[2]] = r); for (let i = 0; i + 2 <= end; i++) for (let c = 0; c < 14; c++) { const v = !rows[i] ? null : c < 13 ? rows[i][c] || null : ((S.data.att.fix || {})[`${iso}|${rows[i][2]}`] || {}).note; if (c === 13 && !v && rows[i]) continue; b.set(dd, colName(c + 1) + (i + 2), v || null); } }
+    for (const p of A.staff) {
+      const ref = A.dcol[d] + p.row, hrf = A.dcol[d] + (p.row + 1), base = b.raw(A.s3, ref); if (base == null) { if (by[p.name] && by[p.name][6]) checks.off.push(`${mdw(iso)} ${p.name}`); continue; }
+      const o = resolveDay(p.name, iso, rows && base !== '외근' ? '정상' : base, by[p.name], exp.get(`${p.name}|${iso}`)); info[ref] = info[hrf] = { ...o, name: p.name, iso };
+      if (rows && !by[p.name]) o.warn.push(['none', '세콤 자료에 없음']);
+      if (o.st !== base) b.set(A.s3, ref, o.st);
+      if (o.hrs !== undefined) b.set(A.s3, hrf, o.hrs); else if (rows && base !== '외근' && !b.sheets[A.s3].cells.get(hrf).f) b.setFormula(A.s3, hrf, `IFERROR(VLOOKUP($C${p.row},'${dd}'!$C$2:$M$40,11,0)-TIME(1,0,0),"")`);
+      for (const [k, x] of o.warn) checks[k].push(`${mdw(iso)} ${p.name} — ${x}`);
+    }
+  }
+  for (const p of A.staff) for (const w of A.wk) { const v = A.srow[p.name] && b.val(A.s2, w.col + A.srow[p.name]); if (typeof v === 'number' && v * 24 >= 48) checks.over.push(`${p.name} ${w.n}주차 — ${fmtValue(v, '[h]:mm').text}${v * 24 > 52 ? ' (52시간 초과)' : ''}`); }
+  return { b, A, info, checks, raw };
+}
+
+// ── 연차사용대장 구조 읽기
+function leaveShape(b) {
+  const s1 = '연차사용내역'; if (!b.sheets[s1]) return null; let year = 0; for (const [, c] of b.sheets[s1].cells) { const y = typeof c.v === 'string' && c.v.match(/(\d{4})년도 연차 사용 내역/); if (y) { year = +y[1]; break; } } if (!year) throw new Error('연차사용내역 시트에서 연도를 찾지 못했습니다');
+  let hr = 0; for (let r = 1; r <= 80; r++) if (squash(b.val(s1, 'C' + r)) === '성명' && squash(b.val(s1, 'B' + r)) === '연번') { hr = r; break; } if (!hr) throw new Error('연차사용내역 시트에서 표 제목 줄을 찾지 못했습니다'); if (!/잔여연차/.test(squash(b.val(s1, 'AZ' + hr)))) throw new Error('연차사용내역 AZ열이 잔여연차가 아닙니다');
+  const months = {}, staff = {};
+  for (let m = 1; m <= 12; m++) { const sh = `${m}월`; if (!b.sheets[sh]) throw new Error(`${sh} 시트가 없습니다`); const days = {}, rows = {}; for (let c = 1; c <= 60; c++) { const d = String(b.at(sh, 5, c) ?? '').match(/^(\d+)\/(\d+)$/); if (d && +d[1] === m) days[+d[2]] = colName(c); } const last = new Date(year, m, 0).getDate(); for (let d = 1; d <= last; d++) if (!days[d]) throw new Error(`${sh} 시트에 ${d}일 칸이 없습니다`);
+    for (let r = 6; r <= Math.min(200, b.sheets[sh].maxR); r++) { const n = b.val(sh, 'C' + r); if (typeof n === 'string' && n.trim()) { if (rows[n.trim()]) throw new Error(`${sh} 시트에 같은 이름이 두 번 있습니다: ${n}`); rows[n.trim()] = r; } } months[m] = { sh, days, rows }; }
+  for (let r = hr + 2; r <= b.sheets[s1].maxR; r++) { const n = b.val(s1, 'C' + r); if (squash(n) === '임원') break; if (typeof n === 'string' && n.trim() && months[1].rows[n.trim()]) staff[n.trim()] = { row: r, photo: squash(b.val(s1, 'I' + r)) === '사진실장' }; }
+  if (!Object.keys(staff).length) throw new Error('직원 명단을 찾지 못했습니다');
+  return { kind: 'leave', key: String(year), year, s1, hr, months, staff };
+}
+function leaveFilled(b, A) { const out = []; for (const M of Object.values(A.months)) for (const [n, r] of Object.entries(M.rows)) for (const [d, c] of Object.entries(M.days)) { const v = squash(b.raw(M.sh, c + r)); if (!v) continue; if (!LTYPES.includes(v)) throw new Error(`${M.sh} ${d}일 ${n} 칸에 '${v}'라고 적혀 있습니다. 연차·반차·기타만 쓸 수 있습니다`); out.push({ name: n, type: v, date: `${A.year}-${p2(parseInt(M.sh, 10))}-${p2(d)}` }); } return out; }
+async function buildLeave(year) {
+  const b = await Book.open(await tplBytes(S.data.books.leave[year].id)), A = leaveShape(b), map = leaveMap(), info = {};
+  for (let m = 1; m <= 12; m++) { const M = A.months[m]; for (const [n, r] of Object.entries(M.rows)) for (const [d, c] of Object.entries(M.days)) { const iso = `${year}-${p2(m)}-${p2(d)}`, e = map.get(`${n}|${iso}`), was = squash(b.raw(M.sh, c + r)); info[M.sh + '!' + c + r] = { name: n, iso, e }; if ((e ? e.type : '') !== was) b.set(M.sh, c + r, e ? e.type : null); } }
+  const orphan = [...new Set((S.data.leaves || []).filter(e => e.dates[0].startsWith(year) && !A.staff[e.name]).map(e => e.name))];
+  const left = n => A.staff[n] ? b.val(A.s1, 'AZ' + A.staff[n].row) : null;
+  return { b, A, info, orphan, left };
+}
+
+// ── 세콤 원본 읽기 (엑셀 파일 또는 붙여넣은 표)
+function rawFromBook(b) { for (const n of b.order) for (let r = 1; r <= 10; r++) { if (squash(b.val(n, 'A' + r)) !== '근무일자') continue; const g = []; for (let i = r; i <= b.sheets[n].maxR; i++) { const row = []; for (let c = 1; c <= Math.max(14, b.sheets[n].maxC); c++) row.push(b.at(n, i, c)); g.push(row); } return rawFromGrid(g); } return null; }
+function rawFromGrid(g) {
+  const hd = g[0].map(squash), ix = RAWHEAD.map(h => hd.indexOf(h)), miss = RAWHEAD.filter((_, i) => ix[i] < 0); if (miss.length) throw new Error(`세콤 자료에 필요한 칸이 없습니다: ${miss.join(', ')}`);
+  const out = {}, bad = []; let n = 0; for (let i = 1; i < g.length; i++) { const row = ix.map((c, k) => rawText(g[i][c], k)); if (!row[0] && !row[2]) continue; const d = row[0].match(/^(\d{4})[-.\/](\d{1,2})[-.\/](\d{1,2})/); if (!d || !row[2]) { bad.push(i + 1); continue; } const ym = `${d[1]}-${p2(d[2])}`, dd = p2(d[3]); const L = ((out[ym] = out[ym] || {})[dd] = out[ym][dd] || []); if (L.some(x => x[2] === row[2])) throw new Error(`${row[0]} ${row[2]} 자료가 두 번 있습니다`); L.push(row); n++; }
+  if (bad.length) throw new Error(`날짜나 이름을 읽지 못한 줄이 있습니다: ${bad.slice(0, 5).join(', ')}번째 줄`); if (!n) throw new Error('세콤 자료에 내용이 없습니다'); return { kind: 'raw', months: out, n };
+}
+async function readUpload(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer()), b = await Book.open(bytes), a = attShape(b) || leaveShape(b); if (a) return { ...a, b, bytes, file: file.name };
+  const r = rawFromBook(b); if (r) return { ...r, file: file.name }; throw new Error('세콤 자료, 월 근태 파일, 연차사용대장 중 어느 것인지 알 수 없습니다');
+}
+
+// ── 근태의 휴가를 연차대장에 맞춘다 (근태에서 온 기록만 더하고 뺀다)
+async function syncLeaves(isos) {
+  bk(); const res = { add: [], del: [] }, exp = leaveMap(e => e.src !== 'att'), cur = leaveMap(e => e.src === 'att'), byYm = {}; for (const i of isos) (byYm[i.slice(0, 7)] = byYm[i.slice(0, 7)] || []).push(i);
+  for (const [ym, list] of Object.entries(byYm)) {
+    const raw = S.data.att.raw[ym] || {}; let names = null, field = new Set(); if (S.data.books.att[ym]) { const b = await Book.open(await tplBytes(S.data.books.att[ym].id)), A = attShape(b); names = A.staff.map(p => p.name); for (const p of A.staff) if (Object.values(A.dcol).some(c => b.raw(A.s3, c + p.row) === '외근')) field.add(p.name); }
+    for (const iso of list) { const rows = raw[iso.slice(8)] || [], who = new Set([...rows.map(r => r[2]), ...(names || []), ...[...cur.keys()].filter(k => k.endsWith('|' + iso)).map(k => k.split('|')[0])]);
+      for (const n of who) { const row = rows.find(r => r[2] === n), fix = S.data.att.fix[`${iso}|${n}`], key = `${n}|${iso}`, had = cur.get(key), o = row || fix ? resolveDay(n, iso, field.has(n) ? '외근' : '정상', row, null) : { st: '' }, want = !exp.has(key) && !offReason(iso) && LTYPES.includes(o.st) ? o.st : '';
+        if (had && had.type === want) continue; if (had) { S.data.leaves = S.data.leaves.filter(e => e !== had); res.del.push(`${mdw(iso)} ${n} ${had.type}`); } if (want) { S.data.leaves.push({ id: uid(), name: n, type: want, dates: [iso], doc: '', note: fix && fix.st ? '근태에서 직접 입력' : `세콤 ${row ? row[5] : ''}`, src: 'att', at: nowIso(), by: S.me.name || S.me.id }); res.add.push(`${mdw(iso)} ${n} ${want}`); } } }
+  }
+  return res;
+}
+
+// ── 파일 올리기: 종류는 내용으로 구분
+function pickBooks() { if (!ghReady()) return openGithubHelp(); const i = document.createElement('input'); i.type = 'file'; i.accept = '.xlsx'; i.multiple = true; i.id = 'bkFile'; i.hidden = true; document.body.append(i); i.onchange = () => { const f = [...i.files]; i.remove(); if (f.length) takeFiles(f); }; i.oncancel = () => i.remove(); i.click(); }
+async function takeFiles(files) { const got = [], bad = []; toast('파일을 읽는 중입니다…'); for (const f of files) { try { got.push(await readUpload(f)); } catch (e) { console.error(e); bad.push(`${f.name}: ${e.message}`); } } await applyUploads(got, bad); }
+const ul = (a, n = 12) => `<ul>${a.slice(0, n).map(x => `<li>${esc(x)}</li>`).join('')}${a.length > n ? `<li>외 ${a.length - n}건</li>` : ''}</ul>`;
+async function applyUploads(got, bad) {
+  if (saving) return toast('저장이 끝난 뒤 다시 올려 주세요', true);
+  const d = bk(), snap = JSON.stringify({ books: d.books, att: d.att, leaves: d.leaves }), lines = [], old = [], pend = [], touch = new Set(), now = nowIso(), me = S.me.name || S.me.id; let dest = '';
+  const back = () => { const o = JSON.parse(snap); Object.assign(d, o); pend.forEach(i => { S.pendingMedia.delete(i); TPLBYTES.delete(i); }); };
+  try {
+    const store = async (g, slot) => { const id = 'bk' + uid(); S.pendingMedia.set(id, await encryptMediaWith(S.dek, id, g.bytes)); TPLBYTES.set(id, g.bytes); pend.push(id); if (slot[g.key]) old.push(slot[g.key].id); const was = !!slot[g.key]; slot[g.key] = { id, name: g.file, at: now }; return was; };
+    for (const g of got.filter(x => x.kind === 'leave')) { // 대장을 먼저 등록해야 근태의 휴가와 겹치는지 볼 수 있다
+      const have = leaveMap(), f = leaveFilled(g.b, g.A || g), add = f.filter(c => !have.has(`${c.name}|${c.date}`)), was = await store(g, d.books.leave);
+      for (const c of add) d.leaves.push({ id: uid(), name: c.name, type: c.type, dates: [c.date], doc: '', note: '엑셀에서 가져옴', src: 'excel', at: now, by: me });
+      lines.push(`<b>${g.year}년 연차사용대장</b> 양식 ${was ? '교체' : '등록'} — ${Object.keys(g.staff).length}명${add.length ? `, 적혀 있던 휴가 ${add.length}건 가져옴` : ''}`); dest = dest || `#/ledger/${g.key}`;
+    }
+    for (const g of got.filter(x => x.kind === 'att')) {
+      const was = await store(g, d.books.att), R = d.att.raw[g.key] = d.att.raw[g.key] || {}; let k = 0; for (let i = 1; i <= g.last; i++) { const rows = dayRows(g.b, i); if (rows.length && !R[p2(i)] && rows.every(r => r[0].startsWith(`${g.key}-${p2(i)}`))) { R[p2(i)] = rows; k++; } } if (!Object.keys(R).length) delete d.att.raw[g.key]; else Object.keys(R).forEach(x => touch.add(`${g.key}-${x}`));
+      lines.push(`<b>${ymLabel(g.key)} 근태 파일</b> 양식 ${was ? '교체' : '등록'} — ${g.staff.length}명${k ? `, 들어 있던 ${k}일치 자료 가져옴` : ''}`); dest = `#/att/${g.key}`;
+    }
+    for (const g of got.filter(x => x.kind === 'raw')) for (const [ym, days] of Object.entries(g.months).sort()) {
+      const R = d.att.raw[ym] = d.att.raw[ym] || {}, ks = Object.keys(days).sort(), rep = ks.filter(k => R[k]); for (const k of ks) { R[k] = days[k]; touch.add(`${ym}-${k}`); }
+      lines.push(`<b>${ymLabel(ym)} 세콤 자료</b> ${ks.map(k => +k + '일').join(', ')}${rep.length ? ` (이미 있던 ${rep.map(k => +k + '일').join(', ')}은 새 자료로 교체)` : ''}${d.books.att[ym] ? '' : `<br><span class="bad">${ymLabel(ym)} 근태 파일이 아직 없습니다. 자료는 보관하고, 그 달 파일을 올리면 바로 채웁니다.</span>`}`); dest = `#/att/${ym}`;
+    }
+    const sy = await syncLeaves([...touch].sort()), noBook = [...new Set([...touch].map(x => x.slice(0, 4)))].filter(y => !d.books.leave[y] && sy.add.length);
+    if (!lines.length) { back(); await noticeModal('올릴 수 있는 파일이 없습니다', ul(bad)); return; }
+    const ok = await new Promise(res => modal(`<h2>이대로 반영할까요?</h2><div class="md bkprev"><ul>${lines.map(x => `<li>${x}</li>`).join('')}</ul>${sy.add.length ? `<p><b>연차사용대장에 추가 ${sy.add.length}건</b></p>${ul(sy.add)}` : ''}${sy.del.length ? `<p><b>연차사용대장에서 빼기 ${sy.del.length}건</b> (세콤에서 바뀜)</p>${ul(sy.del)}` : ''}${noBook.length ? `<p class="bad">${noBook.join(', ')}년 연차사용대장이 아직 없습니다. 휴가 기록은 보관하고, 대장을 올리면 채웁니다.</p>` : ''}${bad.length ? `<p class="bad"><b>읽지 못한 파일 ${bad.length}개</b></p>${ul(bad)}` : ''}</div><div class="actions"><button class="btn" data-x>취소</button><button class="btn primary" data-ok>반영하고 저장</button></div>`, (box, close) => { box.querySelector('[data-x]').onclick = () => { close(); res(false); }; box.querySelector('[data-ok]').onclick = () => { close(); res(true); }; $('#modal').onclick = null; }));
+    if (!ok) { back(); return; }
+    markDirty(`근태·연차 자료 반영: ${got.map(g => g.file || '붙여넣기').join(', ')}${sy.add.length ? ` / 연차대장 +${sy.add.length}` : ''}${sy.del.length ? ` -${sy.del.length}` : ''}`);
+    if (!await saveAll()) { back(); markDirty(); toast('저장하지 못해 반영하지 않았습니다. 다시 시도해 주세요.', true); route(); return; }
+    for (const id of old) { TPLBYTES.delete(id); ghDelete(`media/${id}.bin`, 'media: 이전 양식 삭제').catch(e => console.warn(e)); }
+    if (dest && location.hash !== dest) location.hash = dest; else route();
+  } catch (e) { console.error(e); back(); await noticeModal('반영하지 못했습니다', `<p>${esc(e.message)}</p><p class="fine">저장된 자료는 바뀌지 않았습니다.</p>`); }
+}
+const noticeModal = (t, h) => new Promise(res => modal(`<h2>${esc(t)}</h2><div class="md">${h}</div><div class="actions"><button class="btn primary" data-ok>확인</button></div>`, (box, close) => { box.querySelector('[data-ok]').onclick = () => { close(); res(); }; }));
+function pasteRaw() {
+  if (!ghReady()) return openGithubHelp();
+  modal(`<h2>세콤 자료 붙여넣기</h2><p class="fine">세콤 엑셀에서 제목 줄(근무일자…총근무시간)까지 함께 복사해 붙여넣으세요.</p><textarea id="pRaw" rows="9" class="mono" aria-label="세콤 자료"></textarea><p class="en-plan bad" id="pErr"></p><div class="actions"><button class="btn" data-x>취소</button><button class="btn primary" data-ok>읽기</button></div>`, (box, close) => { box.querySelector('[data-x]').onclick = close; $('#pRaw', box).focus(); box.querySelector('[data-ok]').onclick = async () => { try { const g = $('#pRaw', box).value.replace(/\r/g, '').split('\n').filter(l => l.trim()).map(l => l.split('\t')); if (!g.length || squash(g[0][0]) !== '근무일자') throw new Error('첫 줄이 제목 줄(근무일자로 시작)이 아닙니다'); const r = rawFromGrid(g); close(); await applyUploads([r], []); } catch (e) { $('#pErr', box).textContent = e.message; } }; });
+}
+
+// ── 화면
+function booksPanel() { // 근태 페이지 맨 위
+  if (!canSeeBooks()) return ''; const ms = attMonths(), ys = leaveYears(), d = S.data;
+  return `<section class="section calc bkpanel" id="sec-books"><h2>월 근태현황 · 연차사용대장</h2>
+    ${canEdit() ? `<div class="dropzone" id="bkDrop"><p><b>세콤 근태 파일을 여기에 놓으세요</b><br>월 근태현황을 채우고, 휴가는 연차사용대장에도 함께 넣습니다.</p><p><button class="btn primary" id="bkPick">파일 선택</button> <button class="btn" id="bkPaste">표 붙여넣기</button></p><p class="fine">처음에는 월 근태 파일(여러 달을 한 번에 선택 가능)과 연차사용대장을 올려 양식을 등록하세요. 파일 종류는 자동으로 구분합니다.</p></div>` : ''}
+    <h3 class="calc-h">월 근태현황</h3>${ms.length ? `<div class="tiles">${ms.map(m => { const n = Object.keys(((d.att || {}).raw || {})[m] || {}).length, t = ((d.books || {}).att || {})[m]; return `<a class="tile" href="#/att/${m}"><b>${ymLabel(m)}</b><small>${t ? (n ? `세콤 자료 ${n}일` : '자료 없음') : `<span class="bad">근태 파일 필요 · 자료 ${n}일 보관 중</span>`}</small></a>`; }).join('')}</div>` : '<p class="muted">등록된 달이 없습니다.</p>'}
+    <h3 class="calc-h">연차사용대장</h3>${ys.length ? `<div class="tiles">${ys.map(y => `<a class="tile" href="#/ledger/${y}"><b>${y}년</b><small>${((d.books || {}).leave || {})[y] ? `휴가 기록 ${(d.leaves || []).filter(e => e.dates[0].startsWith(y)).reduce((a, e) => a + e.dates.length, 0)}일` : '<span class="bad">대장 파일 필요</span>'}</small></a>`).join('')}</div>` : '<p class="muted">등록된 대장이 없습니다.</p>'}</section>`;
+}
+function wireBooksPanel() {
+  const z = $('#bkDrop'); if (!z) return; $('#bkPick').onclick = pickBooks; $('#bkPaste').onclick = pasteRaw;
+  z.ondragover = e => { e.preventDefault(); z.classList.add('over'); }; z.ondragleave = () => z.classList.remove('over'); z.ondrop = e => { e.preventDefault(); z.classList.remove('over'); const f = [...e.dataTransfer.files]; if (!f.length) return; ghReady() ? takeFiles(f) : openGithubHelp(); };
+}
+const denyBooks = () => { $('#view').innerHTML = '<div class="wrap"><div class="page-head"><h1>접근 권한이 없습니다</h1><p class="summary">근태현황과 연차사용대장은 관리자·편집자·실무자만 볼 수 있습니다. <a href="#/">홈으로</a></p></div></div>'; };
+const bookBtns = ok => `<span class="head-actions">${canEdit() ? '<button class="btn small" id="bkPick">파일 올리기</button>' : ''}${ok}</span>`;
+let bookSeq = 0;
+async function bookPage(title, load, keep) { // 불러오는 동안 화면이 바뀌면 그리지 않는다
+  const v = $('#view'), q = ++bookSeq, pos = keep ? { t: v.scrollTop, x: ($('.xlwrap') || {}).scrollLeft, y: ($('.xlwrap') || {}).scrollTop } : null; if (!keep) v.innerHTML = `<div class="wrap wide"><div class="crumbs"><a href="#/">홈</a> / <a href="#/s/attendance">근태</a></div><div class="page-head"><h1>${title}</h1></div><p class="muted">불러오는 중입니다…</p></div>`;
+  try { const h = await load(); if (q !== bookSeq || !/^#\/(att|ledger)/.test(location.hash)) return; v.innerHTML = `<div class="wrap wide"><div class="crumbs"><a href="#/">홈</a> / <a href="#/s/attendance">근태</a></div>${h.html}</div>`; h.wire(); if ($('#bkPick')) $('#bkPick').onclick = pickBooks; if (pos) { v.scrollTop = pos.t; const w = $('.xlwrap'); if (w) { w.scrollLeft = pos.x || 0; w.scrollTop = pos.y || 0; } } }
+  catch (e) { console.error(e); if (q === bookSeq) v.innerHTML = `<div class="wrap"><div class="page-head"><h1>${title}</h1></div><p class="calc-warn">${esc(e.message)}</p><p><a href="#/s/attendance">근태 페이지로</a></p></div>`; }
+}
+const warnBar = () => canEdit() && !ghReady() ? '<div class="warn-banner">GitHub 연결 전이라 바꾼 내용이 저장되지 않습니다. 설정에서 토큰을 먼저 등록해 주세요.</div>' : '';
+async function saveBook(b, name, btn) { const t = btn.textContent; btn.disabled = true; btn.textContent = '만드는 중…'; try { const blob = await b.save(), a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); toast('엑셀을 내려받았습니다.'); } catch (e) { console.error(e); toast('엑셀 만들기 실패: ' + e.message, true); } finally { btn.disabled = false; btn.textContent = t; } }
+const freezeCol = () => innerWidth > 860;
+
+function renderAtt(ym, tab, keep) {
+  if (!canSeeBooks()) return denyBooks(); const title = `${ymLabel(ym)} 근태현황`, d = S.data, t = ((d.books || {}).att || {})[ym], ms = attMonths();
+  const nav = `<nav class="toc lgtabs">${ms.map(m => `<a href="#/att/${m}" class="${m === ym ? 'on' : ''}">${ymLabel(m)}</a>`).join('')}</nav>`;
+  if (!t) { const days = Object.keys(((d.att || {}).raw || {})[ym] || {}).sort(); $('#view').innerHTML = `<div class="wrap"><div class="crumbs"><a href="#/">홈</a> / <a href="#/s/attendance">근태</a></div><div class="page-head"><h1>${title}${bookBtns('')}</h1></div>${nav}<section class="section"><h2>${ymLabel(ym)} 근태 파일이 필요합니다</h2><div class="md"><p>${days.length ? `세콤 자료 ${days.map(x => +x + '일').join(', ')}은 보관되어 있습니다. ` : ''}${ymLabel(ym)} 근태 엑셀(.xlsx)을 올리면 그 달의 휴일과 서식에 맞춰 바로 채웁니다.</p></div></section></div>`; if ($('#bkPick')) $('#bkPick').onclick = pickBooks; return; }
+  return bookPage(title, async () => {
+    const X = await buildAtt(ym), { b, A, info, checks, raw } = X, days = Array.from({ length: A.last }, (_, i) => p2(i + 1)), tabs = [A.s3, A.s2, A.s1], cur = days.includes(tab) ? tab : tabs[+tab] || A.s3, ti = tabs.indexOf(cur);
+    const opt = cur === A.s3 ? { fx: freezeCol() ? 3 : 0, fy: 0, cell: (ref, r, c, v) => { const o = info[ref]; if (!o) return null; const isSt = A.staff.some(p => p.row === r); return { click: canEdit(), cls: `${isSt ? (o.src === 'fix' ? 'mfix' : '') : o.fixH ? 'mfix' : o.est ? 'mest' : ''} ${isSt && o.warn.some(w => w[0] === 'none' || w[0] === 'diff') ? 'mwarn' : ''}`, label: `${o.name} ${mdw(o.iso)} ${isSt ? '상태' : '총 근무'} ${fmtValue(v, '[h]:mm').text || '비어 있음'}`, tip: o.warn.map(w => w[1]).join('\n') }; } } : cur === A.s2 ? { fx: freezeCol() ? 6 : 0, fy: 5 } : { fy: ti < 0 ? 1 : 0 };
+    const CK = [['none', '출퇴근 기록 없음', '8시간으로 보정했습니다. 휴가 누락이나 외근이 아닌지 확인하고, 다르면 칸을 눌러 고치세요.'], ['diff', '세콤과 연차대장이 다름', '연차대장(또는 직접 고친 값)을 따랐습니다. 어느 쪽이 맞는지 확인하세요.'], ['over', '주 48시간 이상', '52시간에 가까운 직원입니다. 보정한 시간도 포함됩니다.'], ['sched', '처음 보는 근무스케줄', '표시한 상태로 넣었습니다. 다르면 칸을 눌러 고치세요.'], ['off', '휴일 출근', '엑셀 양식에서 휴일인 칸이라 근태현황에는 넣지 않았습니다. 날짜 시트에는 있습니다.'], ['miss', '출근·퇴근 한쪽 누락', '8시간(반차는 4시간)으로 보정했습니다. 분홍색 칸입니다.']], cnt = CK.reduce((a, [k]) => a + checks[k].length, 0), nd = Object.keys(raw).length;
+    return { html: `<div class="page-head"><h1>${title}${bookBtns('<button class="btn small primary" id="bkDown">⬇ 엑셀 내려받기</button>')}</h1><p class="summary">${nd ? `세콤 자료 ${nd}일 반영 (${+Object.keys(raw).sort()[0]}일 ~ ${+Object.keys(raw).sort().pop()}일)` : '세콤 자료가 아직 없습니다. 파일을 올리면 채워집니다.'} · <a href="#/ledger/${A.y}">${A.y}년 연차사용대장</a></p></div>${warnBar()}${nav}
+      <nav class="toc lgtabs sub">${tabs.map((n, i) => `<a href="#/att/${ym}/${i}" class="${n === cur ? 'on' : ''}">${esc(n)}</a>`).join('')}<label class="daysel">날짜 시트 <select id="daySel"><option value="">선택</option>${days.map(x => `<option value="${x}" ${x === cur ? 'selected' : ''}>${+x}일${raw[x] ? '' : ' (비어 있음)'}</option>`).join('')}</select></label></nav>
+      <div class="xlwrap" tabindex="0" role="region" aria-label="${esc(cur)} 표">${b.html(cur, opt)}</div>
+      ${cur === A.s3 ? `<p class="fine lgkey"><span class="k mest"></span>8시간·4시간으로 보정 <span class="k mfix"></span>직접 고침 <span class="k mwarn"></span>확인 필요${canEdit() ? ' · 상태나 총 근무 칸을 누르면 고칠 수 있습니다' : ''}</p>` : ''}
+      <section class="section"><h2>확인할 것 <span class="fine">${cnt}건</span></h2>${cnt ? CK.filter(([k]) => checks[k].length).map(([k, h, n]) => `<details class="chk" ${k === 'miss' ? '' : 'open'}><summary><b>${h}</b> ${checks[k].length}건</summary><p class="fine">${n}</p><div class="md"><ul>${checks[k].map(x => `<li>${esc(x)}</li>`).join('')}</ul></div></details>`).join('') : '<p class="muted">확인할 항목이 없습니다.</p>'}</section>`,
+    wire: () => { $('#bkDown').onclick = e => saveBook(b, t.name, e.currentTarget); $('#daySel').onchange = e => { if (e.target.value) location.hash = `#/att/${ym}/${e.target.value}`; }; $$('.xl [data-ref]').forEach(x => x.onclick = () => dayModal(info[x.dataset.ref], ym, tab)); } };
+  }, keep);
+}
+function dayModal(o, ym, tab) {
+  const r = o.row, k = `${o.iso}|${o.name}`, f = o.fix || {};
+  modal(`<h2>${esc(o.name)} · ${mdw(o.iso)}</h2><p class="fine">${r ? `세콤: ${esc(r[5])} · 출근 ${esc((r[6] || '없음').slice(-8, -3) || '없음')} · 퇴근 ${esc((r[7] || '없음').slice(-8, -3) || '없음')} · 총 ${esc(r[12])}` : '세콤 자료 없음'}</p>
+    <label>상태<select id="dSt"><option value="">자동 (${esc(f.st ? '고치기 전 값으로' : o.st || '비어 있음')})</option>${ASTATUS.map(s => `<option ${f.st === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
+    <label>총 근무 <span class="fine">(점심 1시간을 뺀 시간. 비우면 자동)</span><input id="dH" placeholder="8:00" inputmode="numeric" value="${esc(f.hrs || '')}" autocomplete="off"></label>
+    <label>비고 <span class="fine">(날짜 시트의 비고 칸에 들어갑니다)</span><input id="dN" value="${esc(f.note || '')}" ${r ? '' : 'disabled'} autocomplete="off"></label><p class="fine">연차·반차·기타로 바꾸면 연차사용대장에도 넣고, 다른 상태로 바꾸면 근태에서 넣었던 기록을 뺍니다.</p><p class="en-plan bad" id="dE"></p>
+    <div class="actions"><button class="btn" data-x>취소</button><button class="btn primary" data-ok>적용</button></div>`, (box, close) => {
+    box.querySelector('[data-x]').onclick = close; box.querySelector('[data-ok]').onclick = async () => {
+      const st = $('#dSt', box).value, h = $('#dH', box).value.trim(), n = $('#dN', box).value.trim(); if (h && (!/^\d{1,2}:[0-5]\d$/.test(h) || textNum(h) >= 1)) { $('#dE', box).textContent = '총 근무는 8:30처럼 시:분으로 적어 주세요.'; return; }
+      const d = bk(), x = {}; if (st) x.st = st; if (h) x.hrs = h; if (n) x.note = n; if (Object.keys(x).length) d.att.fix[k] = x; else delete d.att.fix[k]; close();
+      try { const s = await syncLeaves([o.iso]); markDirty(`근태 수정: ${o.name} ${mdw(o.iso)} ${[st || '자동', h, n].filter(Boolean).join(' · ')}${s.add.length ? ' / 연차대장 추가' : ''}${s.del.length ? ' / 연차대장에서 뺌' : ''}`); await renderAtt(ym, tab, true); if (s.add.length || s.del.length) toast('연차사용대장도 함께 바꿨습니다.'); } catch (e) { toast(e.message, true); }
+    };
+  });
+}
+
+function renderLedger(year, tab, keep) {
+  if (!canSeeBooks()) return denyBooks(); const ys = leaveYears(); year = year || ys[ys.length - 1] || '2027'; const t = ((S.data.books || {}).leave || {})[year], title = `${year}년 연차사용대장`, m = Math.min(12, Math.max(0, parseInt(tab, 10) || 0));
+  const es = (S.data.leaves || []).filter(e => e.dates[0].startsWith(year));
+  if (!t) { $('#view').innerHTML = `<div class="wrap"><div class="crumbs"><a href="#/">홈</a> / <a href="#/s/attendance">근태</a></div><div class="page-head"><h1>${title}${bookBtns('')}</h1></div><section class="section"><h2>${year}년 연차사용대장 파일이 필요합니다</h2><div class="md"><p>${es.length ? `휴가 기록 ${es.length}건은 보관되어 있습니다. ` : ''}${year}년 대장 엑셀(.xlsx)을 올리면 바로 채웁니다.</p></div></section></div>`; if ($('#bkPick')) $('#bkPick').onclick = pickBooks; return; }
+  return bookPage(title, async () => {
+    const { b, A, info, orphan, left } = await buildLeave(year), cur = m ? `${m}월` : A.s1, list = es.filter(e => !m || e.dates.some(d => +d.slice(5, 7) === m)).sort((x, y) => x.dates[0] < y.dates[0] ? 1 : x.dates[0] > y.dates[0] ? -1 : 0), SRC = { att: '근태', excel: '엑셀', manual: '직접 등록' };
+    const opt = m ? { fx: freezeCol() ? 3 : 0, fy: 5, cell: (ref, r, c, v) => { const o = info[cur + '!' + ref]; return o ? { click: canEdit() || !!o.e, label: `${o.name} ${mdw(o.iso)} ${v || '비어 있음'}`, tip: holidayOf(o.iso) } : null; } } : freezeCol() ? {} : { fx: 0 };
+    return { html: `<div class="page-head"><h1>${title}${bookBtns(`${canEdit() ? '<button class="btn small" id="lgAdd">+ 휴가 등록</button>' : ''}<button class="btn small primary" id="bkDown">⬇ 엑셀 내려받기</button>`)}</h1><p class="summary">근태현황의 휴가가 자동으로 들어옵니다. 근태에 없는 휴가나 사진실장 휴가는 직접 등록하세요.</p></div>${warnBar()}
+      ${orphan.length ? `<div class="warn-banner">대장에 이름이 없어 표와 엑셀에 들어가지 못한 직원: ${esc(orphan.join(', '))}</div>` : ''}${HOLIDAYS[year] ? '' : `<div class="warn-banner">${year}년 공휴일 정보가 없어, 직접 등록할 때 주말만 제외합니다.</div>`}
+      ${ys.length > 1 ? `<nav class="toc lgtabs">${ys.map(y => `<a href="#/ledger/${y}" class="${y === year ? 'on' : ''}">${y}년</a>`).join('')}</nav>` : ''}<nav class="toc lgtabs sub"><a href="#/ledger/${year}" class="${m ? '' : 'on'}">연차사용내역</a>${Array.from({ length: 12 }, (_, i) => `<a href="#/ledger/${year}/${i + 1}" class="${m === i + 1 ? 'on' : ''}">${i + 1}월</a>`).join('')}</nav>
+      <div class="xlwrap" tabindex="0" role="region" aria-label="${cur} 표">${b.html(cur, opt)}</div>${m && canEdit() ? '<p class="fine">빈 칸을 누르면 등록하고, 휴가를 누르면 내용을 보거나 지울 수 있습니다.</p>' : ''}
+      <section class="section"><h2>${m ? m + '월 ' : ''}휴가 기록 <span class="fine">${list.length}건</span></h2>${list.length ? `<div class="tbl md"><table><thead><tr><th>직원</th><th>종류</th><th>날짜</th><th>들어온 곳</th><th>문서번호</th><th>메모</th></tr></thead><tbody>${list.map(e => `<tr><td><b>${esc(e.name)}</b></td><td>${esc(e.type)}</td><td>${esc(shortDates(e.dates))}</td><td>${SRC[e.src] || ''}</td><td>${esc(e.doc || '')}</td><td>${esc(e.note || '')}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">기록된 휴가가 없습니다.</p>'}</section>`,
+    wire: () => { const redo = () => renderLedger(year, tab, true); $('#bkDown').onclick = e => saveBook(b, t.name, e.currentTarget); if ($('#lgAdd')) $('#lgAdd').onclick = () => entryModal({}, year, A, left, redo); $$('.xl [data-ref]').forEach(x => x.onclick = () => { const o = info[cur + '!' + x.dataset.ref]; o.e ? entryInfo(o.e, o.iso, redo) : entryModal({ name: o.name, from: o.iso, to: o.iso }, year, A, left, redo); }); } };
+  }, keep);
+}
+function entryInfo(e, date, redo) {
+  const att = e.src === 'att', del = canEdit() && !att;
+  modal(`<h2>${esc(e.name)} · ${esc(e.type)}</h2><p>${esc(shortDates(e.dates))}${e.doc ? `<br>문서번호 ${esc(e.doc)}` : ''}${e.note ? `<br>${esc(e.note)}` : ''}</p><p class="fine">${esc(e.by || '')} ${esc(fmtDate(e.at))} 등록${att ? '<br>근태현황에서 들어온 기록입니다. 근태현황에서 상태를 바꾸면 여기서도 바뀝니다.' : ''}</p>
+    <div class="actions">${att ? `<a class="btn" href="#/att/${date.slice(0, 7)}" data-x>근태현황 열기</a>` : ''}${del && e.dates.length > 1 ? `<button class="btn danger" data-one>${mdw(date)}만 삭제</button>` : ''}${del ? `<button class="btn danger" data-all>${e.dates.length > 1 ? '전체 삭제' : '삭제'}</button>` : ''}<button class="btn primary" data-x>닫기</button></div>`, (box, close) => {
+    $$('[data-x]', box).forEach(x => x.onclick = close);
+    const go = async (ds, msg) => { close(); S.data.leaves = ds.length === e.dates.length ? S.data.leaves.filter(x => x.id !== e.id) : S.data.leaves.map(x => x.id === e.id ? { ...x, dates: x.dates.filter(d => !ds.includes(d)) } : x); await syncLeaves(ds.filter(d => hasAttDay(d))); markDirty(msg); redo(); };
+    const o = box.querySelector('[data-one]'), a = box.querySelector('[data-all]'); if (o) o.onclick = () => go([date], `연차대장 삭제: ${e.name} ${e.type} ${mdw(date)}`); if (a) a.onclick = async () => { if (await confirmModal('휴가 기록 삭제', `${e.name} ${e.type} ${shortDates(e.dates)} 기록을 지울까요?`, '삭제', true)) go(e.dates, `연차대장 삭제: ${e.name} ${e.type} ${shortDates(e.dates)}`); };
+  });
+}
+const hasAttDay = d => !!((((S.data.att || {}).raw || {})[d.slice(0, 7)] || {})[d.slice(8)]) || Object.keys((S.data.att || {}).fix || {}).some(k => k.startsWith(d + '|'));
+
+// 두레이 휴가 메일 제목 → { name, doc, from, to, type } (확실하지 않은 값은 비워 둔다)
+function parseLeaveMail(text) {
+  const t = String(text || '').replace(/\s+/g, ' ').trim(), o = { name: '', doc: '', from: '', to: '', type: '', warn: '' }, doc = t.match(/\d{4}-[A-Z]\d+-\d+/); if (doc) o.doc = doc[0];
+  const at = t.indexOf('[휴가신청]'); if (at < 0) { o.warn = '제목에 [휴가신청]이 없습니다.'; return o; } const who = t.slice(0, at).match(/([가-힣]{2,5})\s*-\s*$/);
+  if (/수신 문서 완료/.test(t)) o.warn = '완료 메일의 이름은 받은 사람이라 신청자를 채우지 않았습니다. 직원을 직접 골라 주세요.'; else if (who) o.name = who[1];
+  const b = t.slice(at + 6).replace(/\d{4}-[A-Z]\d+-\d+/, ''), mk = (y, m, d) => { const x = D(+y, +m - 1, +d); return x.getMonth() === +m - 1 && x.getDate() === +d ? isoD(x) : ''; };
+  let m = b.match(/(\d{4})년\s*(\d{1,2})월\s*(\d{1,2})일?\s*(?:\([^)]*\))?\s*[~∼～-]\s*(?:(\d{4})년\s*)?(?:(\d{1,2})월\s*)?(\d{1,2})일/); if (m) { o.from = mk(m[1], m[2], m[3]); o.to = mk(m[4] || m[1], m[5] || m[2], m[6]); } else if ((m = b.match(/(\d{4})년\s*(\d{1,2})월\s*(\d{1,2})일/))) o.from = o.to = mk(m[1], m[2], m[3]);
+  const rest = m ? b.replace(m[0], '') : b; if (!o.from || !o.to || o.to < o.from || /\d{1,2}\s*일/.test(rest)) { o.from = o.to = ''; o.warn = '날짜를 정확히 읽지 못했습니다. 직접 입력해 주세요.'; }
+  const half = /반차/.test(rest), full = /연차/.test(rest); if (half !== full) o.type = half ? '반차' : '연차'; return o;
+}
+function planEntry(year, name, type, from, to) {
+  const r = { dates: [], off: [], error: '' }; if (!name) return { ...r, error: '직원을 골라 주세요.' }; if (!type) return { ...r, error: '종류를 골라 주세요.' }; if (!from || !to) return { ...r, error: '날짜를 넣어 주세요.' }; if (to < from) return { ...r, error: '종료일이 시작일보다 빠릅니다.' };
+  if (from.slice(0, 4) !== year || to.slice(0, 4) !== year) return { ...r, error: `${year}년 날짜만 등록할 수 있습니다. 해를 넘기는 휴가는 나누어 등록해 주세요.` };
+  const all = datesBetween(from, to), single = all.length === 1 && type === '기타'; for (const d of all) (offReason(d) && !single ? r.off : r.dates).push(d); if (!r.dates.length) return { ...r, error: `선택한 날짜는 ${offReason(all[0])}입니다. 근무일을 골라 주세요.` };
+  const map = leaveMap(), dup = r.dates.filter(d => map.has(`${name}|${d}`)); if (dup.length) r.error = `${dup.map(d => `${mdw(d)} ${map.get(`${name}|${d}`).type}`).join(', ')} 기록이 이미 있습니다. 엑셀은 하루에 한 가지만 적을 수 있습니다. 반차와 기타가 겹치면 기타를 그 주 주말 칸에 등록해 주세요.`; return r;
+}
+function entryModal(p, year, A, left, redo) {
+  modal(`<h2>휴가 등록</h2><label>두레이 메일 제목 붙여넣기 <span class="fine">(선택 — 아래 칸을 채웁니다)</span><input id="enMail" placeholder="[수신 문서 알림] 홍길동 - [휴가신청] ${year}년 1월 5일 연차" autocomplete="off"></label><p class="fine" id="enWarn" hidden></p>
+    <label>직원<select id="enName"><option value="">선택</option>${['', 'p'].map(k => `<optgroup label="${k ? '사진실장' : '내부 직원'}">${Object.entries(A.staff).filter(([, s]) => !!s.photo === !!k).map(([n]) => `<option>${esc(n)}</option>`).join('')}</optgroup>`).join('')}</select></label><label>종류<select id="enType"><option value="">선택</option>${LTYPES.map(t => `<option>${t}</option>`).join('')}</select></label>
+    <div class="form-grid"><label>시작일<input type="date" id="enFrom" min="${year}-01-01" max="${year}-12-31"></label><label>종료일<input type="date" id="enTo" min="${year}-01-01" max="${year}-12-31"></label></div><label>문서번호 <span class="fine">(선택)</span><input id="enDoc" autocomplete="off"></label><label>메모 <span class="fine">(선택)</span><input id="enNote" autocomplete="off"></label><p class="en-plan" id="enPlan" role="status"></p>
+    <div class="actions"><button class="btn" data-x>취소</button><button class="btn primary" data-ok>등록</button></div>`, (box, close) => {
+    const q = i => $('#' + i, box); q('enName').value = p.name || ''; q('enFrom').value = p.from || ''; q('enTo').value = p.to || '';
+    const calc = () => { const r = planEntry(year, q('enName').value, q('enType').value, q('enFrom').value, q('enTo').value), doc = q('enDoc').value.trim(), same = doc && S.data.leaves.find(e => e.doc === doc); if (!r.error && same) r.error = `문서번호 ${doc}는 이미 등록되어 있습니다 (${same.name} ${shortDates(same.dates)}).`; return r; };
+    const show = () => { const r = calc(), el = q('enPlan'), blank = !q('enName').value || !q('enType').value || !q('enFrom').value || !q('enTo').value; el.className = 'en-plan' + (r.error && !blank ? ' bad' : ''); if (r.error) { el.textContent = blank ? '' : r.error; return; } const now = left(q('enName').value), use = q('enType').value === '연차' ? r.dates.length : q('enType').value === '반차' ? r.dates.length / 2 : 0, l = typeof now === 'number' ? now - use : null; el.innerHTML = `기록할 날짜: <b>${esc(r.dates.map(mdw).join(', '))}</b>${r.off.length ? `<br>제외: ${esc(r.off.map(d => `${mdw(d)} ${offReason(d)}`).join(', '))}` : ''}${l == null ? '' : `<br>등록 후 잔여 연차 <b class="${l < 0 ? 'bad' : ''}">${l}일</b>${l < 0 ? ' — 사용가능 연차를 넘습니다' : ''}`}`; };
+    q('enMail').oninput = () => { const t = q('enMail').value.trim(), w = q('enWarn'); if (!t) { w.hidden = true; return; } const o = parseLeaveMail(t); if (o.name && !A.staff[o.name]) { o.warn = `${o.name} 님은 대장 명단에 없습니다.`; o.name = ''; } q('enName').value = o.name; q('enType').value = o.type; q('enFrom').value = o.from; q('enTo').value = o.to; if (o.doc) q('enDoc').value = o.doc; if (!o.type && !o.warn) o.warn = '휴가 종류를 읽지 못했습니다. 직접 골라 주세요.'; w.textContent = o.warn; w.hidden = !o.warn; show(); };
+    q('enFrom').onchange = () => { if (!q('enTo').value || q('enTo').value < q('enFrom').value) q('enTo').value = q('enFrom').value; show(); }; ['enName', 'enType', 'enTo'].forEach(i => q(i).onchange = show); q('enDoc').oninput = show; show(); box.querySelector('[data-x]').onclick = close;
+    box.querySelector('[data-ok]').onclick = () => { const r = calc(); if (r.error) { q('enPlan').className = 'en-plan bad'; q('enPlan').textContent = r.error; return; } const e = { id: uid(), name: q('enName').value, type: q('enType').value, dates: r.dates, doc: q('enDoc').value.trim(), note: q('enNote').value.trim(), src: 'manual', at: nowIso(), by: S.me.name || S.me.id }; close(); bk().leaves.push(e); markDirty(`연차대장 등록: ${e.name} ${e.type} ${shortDates(e.dates)}`); redo(); };
+  });
 }
 
 // ───────────── 공유 링크 (로그인 없이 한 페이지 열람, 계정 비밀번호 제외) ─────────────
@@ -1062,6 +1645,7 @@ async function rotateKeys() {
       const plainImg = await decryptMedia(ids[i], await fetchMediaBytes(ids[i]));
       files.push({ path: `media/${ids[i]}.bin`, bytes: await encryptMediaWith(newM, ids[i], plainImg) });
     }
+    for (const id of bookIds()) { status('엑셀 양식 다시 잠그는 중'); files.push({ path: `media/${id}.bin`, bytes: await encryptMediaWith(newKey, id, await tplBytes(id)) }); }
     const data = JSON.parse(JSON.stringify(S.data));
     if (data.settings.github) delete data.settings.github.token;
     data.keyRotatedAt = nowIso();
