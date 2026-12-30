@@ -1450,21 +1450,41 @@ async function applyUploads(got, bad) {
   } catch (e) { console.error(e); back(); await noticeModal('반영하지 못했습니다', `<p>${esc(e.message)}</p><p class="fine">저장된 자료는 바뀌지 않았습니다.</p>`); }
 }
 const noticeModal = (t, h) => new Promise(res => modal(`<h2>${esc(t)}</h2><div class="md">${h}</div><div class="actions"><button class="btn primary" data-ok>확인</button></div>`, (box, close) => { box.querySelector('[data-ok]').onclick = () => { close(); res(); }; }));
-function pasteRaw() {
-  if (!ghReady()) return openGithubHelp();
-  modal(`<h2>세콤 자료 붙여넣기</h2><p class="fine">세콤 엑셀에서 제목 줄(근무일자…총근무시간)까지 함께 복사해 붙여넣으세요.</p><textarea id="pRaw" rows="9" class="mono" aria-label="세콤 자료"></textarea><p class="en-plan bad" id="pErr"></p><div class="actions"><button class="btn" data-x>취소</button><button class="btn primary" data-ok>읽기</button></div>`, (box, close) => { box.querySelector('[data-x]').onclick = close; $('#pRaw', box).focus(); box.querySelector('[data-ok]').onclick = async () => { try { const g = $('#pRaw', box).value.replace(/\r/g, '').split('\n').filter(l => l.trim()).map(l => l.split('\t')); if (!g.length || squash(g[0][0]) !== '근무일자') throw new Error('첫 줄이 제목 줄(근무일자로 시작)이 아닙니다'); const r = rawFromGrid(g); close(); await applyUploads([r], []); } catch (e) { $('#pErr', box).textContent = e.message; } }; });
+function gridFromPaste(text) { // 엑셀에서 복사한 표(탭 구분). 제목 줄은 있어도 없어도 된다
+  const g = []; let row = [], cell = '', q = false; const t = text.replace(/\r\n?/g, '\n').replace(/\n+$/, '');
+  for (let i = 0; i < t.length; i++) { const c = t[i]; if (q) { if (c === '"') { if (t[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += c; } else if (c === '"' && !cell) q = true; else if (c === '\t') { row.push(cell); cell = ''; } else if (c === '\n') { row.push(cell); g.push(row); row = []; cell = ''; } else cell += c; } row.push(cell); g.push(row);
+  const rows = g.map(x => x.map(y => y.trim())).filter(x => x.some(Boolean)); let h = rows.findIndex(x => x.some(y => squash(y) === '근무일자'));
+  if (h < 0) { if (!rows.length || !/^\d{4}\s*[-.\/]\s*\d{1,2}\s*[-.\/]\s*\d{1,2}/.test(rows[0][0])) throw new Error('근무일자부터 총근무시간까지 13칸을 모두 선택해 복사해 주세요'); if (rows.some(x => x.length < 13)) throw new Error('칸이 모자랍니다. 근무일자부터 총근무시간까지 13칸을 모두 선택해 복사해 주세요'); rows.unshift(RAWHEAD.slice()); h = 0; }
+  const hd = rows[h].map(squash), at = n => hd.indexOf(n), ap = (h12, m) => /오후|pm/i.test(m) ? h12 % 12 + 12 : /오전|am/i.test(m) ? h12 % 12 : h12;
+  return rows.slice(h).map((x, k) => k ? x.map((v, c) => { let m; // 엑셀 표시 형식 때문에 모양이 달라진 날짜·시간만 세콤 모양으로 되돌린다
+    if (c === at('근무일자') && (m = v.match(/^(\d{4})\s*[-.\/]\s*(\d{1,2})\s*[-.\/]\s*(\d{1,2})/))) return `${m[1]}-${p2(m[2])}-${p2(m[3])}`;
+    if ((c === at('출근시간') || c === at('퇴근시간')) && (m = v.match(/^(\d{4})\s*[-.\/]\s*(\d{1,2})\s*[-.\/]\s*(\d{1,2})\.?\s+(오전|오후|AM|PM)?\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i))) return `${m[1]}-${p2(m[2])}-${p2(m[3])} ${p2(ap(+m[5], m[4] || m[8] || ''))}:${m[6]}:${m[7] || '00'}`;
+    if (['지각시간', '야간근무시간', '총근무시간'].some(n => c === at(n)) && (m = v.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/))) return `${p2(m[1])}:${m[2]}`; return v; }) : x);
 }
+const rawSummary = r => Object.entries(r.months).sort().map(([ym, d]) => `${ymLabel(ym)} ${Object.keys(d).sort().map(k => +k + '일').join(', ')}`).join(' / ') + ` · 모두 ${r.n}줄`;
+function pasteRaw(text) {
+  if (!ghReady()) return openGithubHelp();
+  modal(`<h2>세콤 자료 붙여넣기</h2><p class="fine">세콤 엑셀을 열어 내용을 선택하고 <b>복사(Ctrl+C)</b>한 뒤, 아래 칸을 눌러 <b>붙여넣기(Ctrl+V)</b>하세요. 전체 선택(Ctrl+A)해서 복사해도 되고, 제목 줄은 없어도 됩니다.</p><textarea id="pRaw" rows="9" class="mono" wrap="off" aria-label="세콤 자료" placeholder="여기에 붙여넣기"></textarea><p class="en-plan" id="pMsg" role="status"></p><div class="actions"><button class="btn" data-x>취소</button><button class="btn primary" data-ok disabled>다음</button></div>`, (box, close) => {
+    const ta = $('#pRaw', box), ok = box.querySelector('[data-ok]'), msg = $('#pMsg', box); let got = null;
+    const read = () => { got = null; msg.className = 'en-plan'; msg.textContent = ''; if (ta.value.trim()) { try { got = rawFromGrid(gridFromPaste(ta.value)); msg.textContent = `읽은 자료: ${rawSummary(got)}`; } catch (e) { msg.className = 'en-plan bad'; msg.textContent = e.message; } } ok.disabled = !got; };
+    ta.oninput = read; if (text) { ta.value = text; read(); } box.querySelector('[data-x]').onclick = close; ok.onclick = async () => { const g = got; close(); await applyUploads([g], []); };
+  }); $('#pRaw').focus();
+}
+document.addEventListener('paste', e => { // 근태 화면에서는 칸을 누르지 않고 Ctrl+V만 해도 된다
+  if (!S.me || !/^#\/(att|s\/attendance)/.test(location.hash) || !canSeeBooks() || !canEdit() || S.editing || !$('#modal').hidden || (e.target.closest && e.target.closest('input,textarea,select,[contenteditable]'))) return;
+  const t = e.clipboardData && e.clipboardData.getData('text/plain'); if (!t || !t.includes('\t') || !(/근무일자/.test(t) || /^\s*\d{4}\s*[-.\/]/.test(t))) return; e.preventDefault(); pasteRaw(t);
+});
 
 // ── 화면
 function booksPanel() { // 근태 페이지 맨 위
   if (!canSeeBooks()) return ''; const ms = attMonths(), ys = leaveYears(), d = S.data;
   return `<section class="section calc bkpanel" id="sec-books"><h2>월 근태현황 · 연차사용대장</h2>
-    ${canEdit() ? `<div class="dropzone" id="bkDrop"><p><b>세콤 근태 파일을 여기에 놓으세요</b><br>월 근태현황을 채우고, 휴가는 연차사용대장에도 함께 넣습니다.</p><p><button class="btn primary" id="bkPick">파일 선택</button> <button class="btn" id="bkPaste">표 붙여넣기</button></p><p class="fine">처음에는 월 근태 파일(여러 달을 한 번에 선택 가능)과 연차사용대장을 올려 양식을 등록하세요. 파일 종류는 자동으로 구분합니다. .xlsx와 .xlsb 모두 됩니다.</p></div>` : ''}
+    ${canEdit() ? `<div class="dropzone" id="bkDrop"><p><b>세콤 근태 파일을 여기에 놓거나, 엑셀 내용을 복사해 붙여넣으세요 (Ctrl+V)</b><br>월 근태현황을 채우고, 휴가는 연차사용대장에도 함께 넣습니다.</p><p><button class="btn primary" id="bkPick">파일 선택</button> <button class="btn" id="bkPaste">세콤 내용 붙여넣기</button></p><p class="fine">처음에는 월 근태 파일(여러 달을 한 번에 선택 가능)과 연차사용대장을 올려 양식을 등록하세요. 파일 종류는 자동으로 구분합니다. .xlsx와 .xlsb 모두 됩니다.</p></div>` : ''}
     <h3 class="calc-h">월 근태현황</h3>${ms.length ? `<div class="tiles">${ms.map(m => { const n = Object.keys(((d.att || {}).raw || {})[m] || {}).length, t = ((d.books || {}).att || {})[m]; return `<a class="tile" href="#/att/${m}"><b>${ymLabel(m)}</b><small>${t ? (n ? `세콤 자료 ${n}일` : '자료 없음') : `<span class="bad">근태 파일 필요 · 자료 ${n}일 보관 중</span>`}</small></a>`; }).join('')}</div>` : '<p class="muted">등록된 달이 없습니다.</p>'}
     <h3 class="calc-h">연차사용대장</h3>${ys.length ? `<div class="tiles">${ys.map(y => `<a class="tile" href="#/ledger/${y}"><b>${y}년</b><small>${((d.books || {}).leave || {})[y] ? `휴가 기록 ${(d.leaves || []).filter(e => e.dates[0].startsWith(y)).reduce((a, e) => a + e.dates.length, 0)}일` : '<span class="bad">대장 파일 필요</span>'}</small></a>`).join('')}</div>` : '<p class="muted">등록된 대장이 없습니다.</p>'}</section>`;
 }
 function wireBooksPanel() {
-  const z = $('#bkDrop'); if (!z) return; $('#bkPick').onclick = pickBooks; $('#bkPaste').onclick = pasteRaw;
+  const z = $('#bkDrop'); if (!z) return; $('#bkPick').onclick = pickBooks; $('#bkPaste').onclick = () => pasteRaw();
   z.ondragover = e => { e.preventDefault(); z.classList.add('over'); }; z.ondragleave = () => z.classList.remove('over'); z.ondrop = e => { e.preventDefault(); z.classList.remove('over'); const f = [...e.dataTransfer.files]; if (!f.length) return; ghReady() ? takeFiles(f) : openGithubHelp(); };
 }
 const denyBooks = () => { $('#view').innerHTML = '<div class="wrap"><div class="page-head"><h1>접근 권한이 없습니다</h1><p class="summary">근태현황과 연차사용대장은 관리자·편집자·실무자만 볼 수 있습니다. <a href="#/">홈으로</a></p></div></div>'; };
@@ -1494,12 +1514,12 @@ function renderAtt(ym, tab, keep) {
     const X = await buildAtt(ym), { b, A, info, checks, raw } = X, days = Array.from({ length: A.last }, (_, i) => p2(i + 1)), tabs = [A.s3, A.s2, A.s1], cur = days.includes(tab) ? tab : tabs[+tab] || A.s3, ti = tabs.indexOf(cur);
     const opt = cur === A.s3 ? { fx: freezeCol() ? 3 : 0, fy: 0, cell: (ref, r, c, v) => { const o = info[ref]; if (!o) return null; const isSt = A.staff.some(p => p.row === r); return { click: canEdit(), cls: `${isSt ? (o.src === 'fix' ? 'mfix' : '') : o.fixH ? 'mfix' : o.est ? 'mest' : ''} ${isSt && o.warn.some(w => w[0] === 'none' || w[0] === 'diff') ? 'mwarn' : ''}`, label: `${o.name} ${mdw(o.iso)} ${isSt ? '상태' : '총 근무'} ${fmtValue(v, '[h]:mm').text || '비어 있음'}`, tip: o.warn.map(w => w[1]).join('\n') }; } } : cur === A.s2 ? { fx: freezeCol() ? 6 : 0, fy: 5 } : { fy: ti < 0 ? 1 : 0 };
     const CK = [['none', '출퇴근 기록 없음', '8시간으로 보정했습니다. 휴가 누락이나 외근이 아닌지 확인하고, 다르면 칸을 눌러 고치세요.'], ['diff', '세콤과 연차대장이 다름', '연차대장(또는 직접 고친 값)을 따랐습니다. 어느 쪽이 맞는지 확인하세요.'], ['over', '주 48시간 이상', '52시간에 가까운 직원입니다. 보정한 시간도 포함됩니다.'], ['sched', '처음 보는 근무스케줄·상태', '표시한 상태로 넣었습니다. 다르면 칸을 눌러 고치세요.'], ['off', '휴일 출근', '엑셀 양식에서 휴일인 칸이라 근태현황에는 넣지 않았습니다. 날짜 시트에는 있습니다.'], ['stale', '다른 달 자료가 남은 날짜 시트', '아직 이 날짜의 세콤 자료가 없어 엑셀에 남아 있던 자료로 계산되고 있습니다. 세콤 파일을 올리면 바뀝니다.'], ['miss', '출근·퇴근 한쪽 누락', '8시간(반차는 4시간)으로 보정했습니다. 분홍색 칸입니다.']], cnt = CK.reduce((a, [k]) => a + checks[k].length, 0), nd = Object.keys(raw).length;
-    return { html: `<div class="page-head"><h1>${title}${bookBtns('<button class="btn small" id="bkRep" title="근태현황·근무시간통계·본부별 근태현황 시트만">⬇ 보고용 내려받기</button><button class="btn small primary" id="bkDown">⬇ 엑셀 내려받기</button>')}</h1><p class="summary">${nd ? `세콤 자료 ${nd}일 반영 (${+Object.keys(raw).sort()[0]}일 ~ ${+Object.keys(raw).sort().pop()}일)` : '세콤 자료가 아직 없습니다. 파일을 올리면 채워집니다.'} · <a href="#/ledger/${A.y}">${A.y}년 연차사용대장</a></p></div>${warnBar()}${nav}
+    return { html: `<div class="page-head"><h1>${title}${bookBtns((canEdit() ? '<button class="btn small" id="bkPaste">세콤 붙여넣기</button>' : '') + '<button class="btn small" id="bkRep" title="근태현황·근무시간통계·본부별 근태현황 시트만">⬇ 보고용 내려받기</button><button class="btn small primary" id="bkDown">⬇ 엑셀 내려받기</button>')}</h1><p class="summary">${nd ? `세콤 자료 ${nd}일 반영 (${+Object.keys(raw).sort()[0]}일 ~ ${+Object.keys(raw).sort().pop()}일)` : '세콤 자료가 아직 없습니다. 파일을 올리면 채워집니다.'} · <a href="#/ledger/${A.y}">${A.y}년 연차사용대장</a></p></div>${warnBar()}${nav}
       <nav class="toc lgtabs sub">${tabs.map((n, i) => `<a href="#/att/${ym}/${i}" class="${n === cur ? 'on' : ''}">${esc(n)}</a>`).join('')}<label class="daysel">날짜 시트 <select id="daySel"><option value="">선택</option>${days.map(x => `<option value="${x}" ${x === cur ? 'selected' : ''}>${+x}일${raw[x] ? '' : ' (비어 있음)'}</option>`).join('')}</select></label></nav>
       <div class="xlwrap" tabindex="0" role="region" aria-label="${esc(cur)} 표">${b.html(cur, opt)}</div>${unsupNote(b, cur)}
       ${cur === A.s3 ? `<p class="fine lgkey"><span class="k mest"></span>8시간·4시간으로 보정 <span class="k mfix"></span>직접 고침 <span class="k mwarn"></span>확인 필요${canEdit() ? ' · 상태나 총 근무 칸을 누르면 고칠 수 있습니다' : ''}</p>` : ''}
       <section class="section"><h2>확인할 것 <span class="fine">${cnt}건</span></h2>${cnt ? CK.filter(([k]) => checks[k].length).map(([k, h, n]) => `<details class="chk" ${k === 'miss' ? '' : 'open'}><summary><b>${h}</b> ${checks[k].length}건</summary><p class="fine">${n}</p><div class="md"><ul>${checks[k].map(x => `<li>${esc(x)}</li>`).join('')}</ul></div></details>`).join('') : '<p class="muted">확인할 항목이 없습니다.</p>'}</section>`,
-    wire: () => { $('#bkDown').onclick = e => saveBook(b, t.name, e.currentTarget); $('#bkRep').onclick = e => downloadReport(ym, X, t, e.currentTarget); $('#daySel').onchange = e => { if (e.target.value) location.hash = `#/att/${ym}/${e.target.value}`; }; $$('.xl [data-ref]').forEach(x => x.onclick = () => dayModal(info[x.dataset.ref], ym, tab)); } };
+    wire: () => { if ($('#bkPaste')) $('#bkPaste').onclick = () => pasteRaw(); $('#bkDown').onclick = e => saveBook(b, t.name, e.currentTarget); $('#bkRep').onclick = e => downloadReport(ym, X, t, e.currentTarget); $('#daySel').onchange = e => { if (e.target.value) location.hash = `#/att/${ym}/${e.target.value}`; }; $$('.xl [data-ref]').forEach(x => x.onclick = () => dayModal(info[x.dataset.ref], ym, tab)); } };
   }, keep);
 }
 function dayModal(o, ym, tab) {
